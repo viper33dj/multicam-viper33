@@ -1,0 +1,25 @@
+name: MultiCamViper33
+options:
+  bundleIdPrefix: es.viper33
+targets:
+  MultiCamViper33:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [MultiCamViper33]
+    info:
+      path: MultiCamViper33/Info.plist
+      properties:
+        CFBundleDisplayName: MultiCam Viper33
+        NSCameraUsageDescription: Cámara para grabar tus sesiones DJ
+        NSMicrophoneUsageDescription: Audio de referencia para sincronizar
+        NSLocalNetworkUsageDescription: Conectar cámaras y realizador en tu wifi
+        NSBonjourServices: [_multicam._tcp]
+        UILaunchStoryboardName: ""
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: es.viper33.multicam
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
