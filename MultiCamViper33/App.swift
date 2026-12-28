@@ -1353,7 +1353,14 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         if con.isVideoRotationAngleSupported(anguloDerecho) {
             con.videoRotationAngle = anguloDerecho
         }
-        if con.isVideoMirroringSupported { con.isVideoMirrored = frontal }
+        // OJO: poner isVideoMirrored con automaticallyAdjustsVideoMirroring
+        // activado (valor por defecto) lanza una excepción y cierra la app.
+        // Pasaba al cambiar a la cámara delantera (en la trasera el espejo
+        // no está soportado y no se tocaba).
+        if con.isVideoMirroringSupported {
+            con.automaticallyAdjustsVideoMirroring = false
+            con.isVideoMirrored = frontal
+        }
     }
 
     func cambiarFormato(horizontal nuevo: Bool) {
@@ -1368,24 +1375,42 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
-    private func ponerCamara(frontal: Bool) {
-        if let e = entrada { sesion.removeInput(e) }
+    // Debe llamarse en colaCamara y entre begin/commitConfiguration.
+    // Si la cámara nueva no se puede añadir, se vuelve a poner la anterior:
+    // la sesión nunca queda sin entrada ni la app se cierra.
+    @discardableResult
+    private func ponerCamara(frontal: Bool) -> Bool {
         guard let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video,
                         position: frontal ? .front : .back),
-              let inp = try? AVCaptureDeviceInput(device: dev),
-              sesion.canAddInput(inp) else { return }
+              let inp = try? AVCaptureDeviceInput(device: dev) else { return false }
+        let anterior = entrada
+        if let anterior { sesion.removeInput(anterior) }
+        guard sesion.canAddInput(inp) else {
+            if let anterior, sesion.canAddInput(anterior) {
+                sesion.addInput(anterior)
+            } else {
+                entrada = nil
+            }
+            return false
+        }
         sesion.addInput(inp); entrada = inp
         if let salida = sesion.outputs.first as? AVCaptureVideoDataOutput {
             ajustarConexion(salida)
         }
+        return true
     }
 
     func girar() {
-        frontal.toggle()
+        let destino = !frontal
+        frontal = destino
         colaCamara.async {
             self.sesion.beginConfiguration()
-            self.ponerCamara(frontal: self.frontal)
+            let ok = self.ponerCamara(frontal: destino)
             self.sesion.commitConfiguration()
+            if !ok {
+                // No se pudo cambiar: se deja el estado como estaba.
+                DispatchQueue.main.async { self.frontal = !destino }
+            }
         }
     }
 
@@ -1471,7 +1496,12 @@ struct VistaPrevia: UIViewRepresentable {
             if con.isVideoRotationAngleSupported(angulo) {
                 con.videoRotationAngle = angulo
             }
-            if con.isVideoMirroringSupported { con.isVideoMirrored = frontal }
+            // Igual que en la salida: sin desactivar el ajuste automático,
+            // poner isVideoMirrored lanza una excepción y cierra la app.
+            if con.isVideoMirroringSupported {
+                con.automaticallyAdjustsVideoMirroring = false
+                con.isVideoMirrored = frontal
+            }
         }
     }
 }
