@@ -23,3 +23,46 @@ workflows:
           zip -r MultiCamViper33.ipa Payload
     artifacts:
       - MultiCamViper33.ipa
+  multicam-mac:
+    name: MultiCam Viper33 Mac Catalyst
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Instalar XcodeGen
+        script: brew install xcodegen
+      - name: Generar proyecto
+        script: |
+          xcodebuild -version
+          xcodegen generate
+      - name: Compilar Mac Catalyst universal sin firmar
+        script: |
+          xcodebuild -project MultiCamViper33.xcodeproj -scheme MultiCamViper33 \
+            -configuration Release \
+            -destination 'platform=macOS,variant=Mac Catalyst' \
+            -derivedDataPath build-mac CODE_SIGNING_ALLOWED=NO \
+            ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO build
+      - name: Verificar minimo macOS y arquitecturas
+        script: |
+          APP=$(find build-mac/Build/Products -maxdepth 2 -name 'MultiCamViper33.app' | head -1)
+          echo "APP=$APP"
+          ls -la "$APP/Contents/MacOS/"
+          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" || true
+          file "$APP/Contents/MacOS/MultiCamViper33"
+          lipo -info "$APP/Contents/MacOS/MultiCamViper33"
+          vtool -show-build "$APP/Contents/MacOS/MultiCamViper33" | head -40
+      - name: Comprobar que iOS sigue compilando
+        script: |
+          xcodebuild -project MultiCamViper33.xcodeproj -scheme MultiCamViper33 \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Empaquetar app Mac
+        script: |
+          APP=$(find build-mac/Build/Products -maxdepth 2 -name 'MultiCamViper33.app' | head -1)
+          rm -f MultiCamViper33-mac.zip
+          ditto -c -k --keepParent "$APP" MultiCamViper33-mac.zip
+          ls -la MultiCamViper33-mac.zip
+    artifacts:
+      - MultiCamViper33-mac.zip
