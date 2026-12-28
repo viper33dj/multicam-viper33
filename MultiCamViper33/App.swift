@@ -88,6 +88,8 @@ final class RealizadorModelo: ObservableObject {
     // Efectos (fase 1)
     @Published var transicionTipo = "Stinger"
     @Published var layout = "Solo"
+    @Published var partidaVertical = true   // Partida: true = lienzo vertical, cámaras arriba/abajo; false = lienzo horizontal, lado a lado
+    private var formatoGrabacionHorizontal: Bool? = nil   // formato fijado al empezar a grabar
     @Published var filtro = "Natural"
     @Published var logoVisible = true
     @Published var rotuloVisible = true
@@ -285,6 +287,7 @@ final class RealizadorModelo: ObservableObject {
     func alternarGrabacion() {
         if grabando {
             grabando = false
+            formatoGrabacionHorizontal = nil
             temporizador?.invalidate(); temporizador = nil
             grabador.parar { [weak self] ok in
                 DispatchQueue.main.async {
@@ -295,7 +298,10 @@ final class RealizadorModelo: ObservableObject {
         } else {
             mensaje = nil
             let img = programa.flatMap { imagenes[$0] }
-            let horizontal = (img?.size.width ?? 720) > (img?.size.height ?? 1280)
+            // En Partida manda el selector vertical/horizontal, no el formato de la cámara
+            let horizontal = layout == "Partida" ? !partidaVertical
+                : (img?.size.width ?? 720) > (img?.size.height ?? 1280)
+            formatoGrabacionHorizontal = horizontal
             grabador.arrancar(ancho: horizontal ? 1280 : 720,
                               alto: horizontal ? 720 : 1280) { [weak self] ok in
                 DispatchQueue.main.async {
@@ -376,7 +382,9 @@ final class RealizadorModelo: ObservableObject {
         let estado = (
             clave: clave, destino: imgDestino, nDestino: contadores[clave] ?? 0,
             imagenes: imagenes, contadores: contadores, transicion: transicion,
-            layout: layout, filtro: filtro, logoVisible: logoVisible,
+            layout: layout, partidaVertical: partidaVertical,
+            formatoGrabacionHorizontal: formatoGrabacionHorizontal,
+            filtro: filtro, logoVisible: logoVisible,
             rotuloVisible: rotuloVisible, titulo: tituloTema,
             beatActivo: beatActivo, espectroVisible: espectroVisible,
             empuje: empujeActivo, zoom: zoomNivel, espectro: espectro,
@@ -402,14 +410,23 @@ final class RealizadorModelo: ObservableObject {
     private typealias Estado = (
         clave: String, destino: UIImage, nDestino: Int,
         imagenes: [String: UIImage], contadores: [String: Int],
-        transicion: Transicion?, layout: String, filtro: String,
+        transicion: Transicion?, layout: String, partidaVertical: Bool,
+        formatoGrabacionHorizontal: Bool?, filtro: String,
         logoVisible: Bool, rotuloVisible: Bool, titulo: String,
         beatActivo: Bool, espectroVisible: Bool, empuje: Bool,
         zoom: Double, espectro: [Float], ultimoBeat: Date,
         introInicio: Date?, rotuloDesde: Date, grabando: Bool)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
-        let horizontal = e.destino.size.width > e.destino.size.height
+        // Lienzo: en Partida lo manda el selector; grabando, el formato fijado al empezar
+        let horizontal: Bool
+        if e.grabando, let fg = e.formatoGrabacionHorizontal {
+            horizontal = fg
+        } else if e.layout == "Partida" {
+            horizontal = !e.partidaVertical
+        } else {
+            horizontal = e.destino.size.width > e.destino.size.height
+        }
         let W: CGFloat = horizontal ? 1280 : 720
         let H: CGFloat = horizontal ? 720 : 1280
         let S = min(W, H) / 720   // escala para overlays en ambos formatos
@@ -456,12 +473,14 @@ final class RealizadorModelo: ObservableObject {
             c.fill(CGRect(x: 0, y: 0, width: W, height: H))
 
             func dibujar(_ cg: CGImage, en rect: CGRect, zoom: CGFloat = 1,
-                          alfa: CGFloat = 1) {
+                          alfa: CGFloat = 1, ajusteCompleto: Bool = false) {
                 c.saveGState()
                 c.clip(to: rect)
                 c.setAlpha(alfa)
                 let iw = CGFloat(cg.width), ih = CGFloat(cg.height)
-                let escala = max(rect.width / iw, rect.height / ih) * zoom
+                let escala = (ajusteCompleto
+                    ? min(rect.width / iw, rect.height / ih)
+                    : max(rect.width / iw, rect.height / ih)) * zoom
                 let dw = iw * escala, dh = ih * escala
                 let destino = CGRect(x: rect.midX - dw / 2, y: rect.midY - dh / 2,
                                      width: dw, height: dh)
@@ -471,6 +490,13 @@ final class RealizadorModelo: ObservableObject {
                 c.draw(cg, in: CGRect(x: destino.minX, y: 0,
                                       width: destino.width, height: destino.height))
                 c.restoreGState()
+            }
+            // Imagen entera sin cortar: fondo ambiente oscurecido + primer plano ajustado
+            func dibujarSinCorte(_ cg: CGImage, en rect: CGRect, zoom: CGFloat = 1) {
+                dibujar(cg, en: rect)
+                UIColor.black.withAlphaComponent(0.55).setFill()
+                c.fill(rect)
+                dibujar(cg, en: rect, zoom: zoom, ajusteCompleto: true)
             }
             let completo = CGRect(x: 0, y: 0, width: W, height: H)
 
@@ -562,22 +588,29 @@ final class RealizadorModelo: ObservableObject {
                 let otraHorizontal = otra.width > otra.height
                 let pw: CGFloat = otraHorizontal ? 384 * S : 216 * S
                 let ph: CGFloat = otraHorizontal ? 216 * S : 384 * S
-                let pip = CGRect(x: W - pw - 24 * S, y: H - ph - 200 * S,
+                let pip = CGRect(x: max(24 * S, W - pw - 24 * S),
+                                 y: max(24 * S, H - ph - 200 * S),
                                  width: pw, height: ph)
                 dorado.setFill()
                 c.fill(pip.insetBy(dx: -4, dy: -4))
-                dibujar(otra, en: pip)
+                dibujarSinCorte(otra, en: pip)
             } else if e.layout == "Partida", let otra = cgOtra {
+                // Vertical: arriba/abajo en lienzo 9:16. Horizontal: lado a lado en 16:9.
+                // Ninguna cámara se corta: relleno ambiente + imagen ajustada entera.
                 if horizontal {
-                    dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W / 2, height: H),
-                            zoom: zoom)
-                    dibujar(otra, en: CGRect(x: W / 2, y: 0, width: W / 2, height: H))
+                    dibujarSinCorte(cgDestino,
+                                    en: CGRect(x: 0, y: 0, width: W / 2, height: H),
+                                    zoom: zoom)
+                    dibujarSinCorte(otra,
+                                    en: CGRect(x: W / 2, y: 0, width: W / 2, height: H))
                     dorado.setFill()
                     c.fill(CGRect(x: W / 2 - 3, y: 0, width: 6, height: H))
                 } else {
-                    dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W, height: H / 2),
-                            zoom: zoom)
-                    dibujar(otra, en: CGRect(x: 0, y: H / 2, width: W, height: H / 2))
+                    dibujarSinCorte(cgDestino,
+                                    en: CGRect(x: 0, y: 0, width: W, height: H / 2),
+                                    zoom: zoom)
+                    dibujarSinCorte(otra,
+                                    en: CGRect(x: 0, y: H / 2, width: W, height: H / 2))
                     dorado.setFill()
                     c.fill(CGRect(x: 0, y: H / 2 - 3, width: W, height: 6))
                 }
@@ -864,6 +897,11 @@ struct RealizadorView: View {
                     chip("Solo", icono: "rectangle.fill", activo: m.layout == "Solo") { m.layout = "Solo" }
                     chip("PiP", icono: "pip.fill", activo: m.layout == "PiP") { m.layout = "PiP" }
                     chip("Partida", icono: "rectangle.split.2x1.fill", activo: m.layout == "Partida") { m.layout = "Partida" }
+                    if m.layout == "Partida" {
+                        grupo("PARTIDA")
+                        chip("Vertical", icono: "arrow.up.and.down", activo: m.partidaVertical) { m.partidaVertical = true }
+                        chip("Horizontal", icono: "arrow.left.and.right", activo: !m.partidaVertical) { m.partidaVertical = false }
+                    }
                     grupo("FILTRO")
                     chip("Natural", icono: "camera.fill", activo: m.filtro == "Natural") { m.filtro = "Natural" }
                     chip("Neón", icono: "lightbulb.fill", activo: m.filtro == "Neón") { m.filtro = "Neón" }
