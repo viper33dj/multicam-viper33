@@ -4,6 +4,7 @@ import Network
 import CoreImage
 import UIKit
 import Photos
+import Accelerate
 
 @main
 struct MultiCamApp: App {
@@ -30,24 +31,84 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Realizador (iPad): busca cámaras por Bonjour y muestra su vídeo
+// MARK: - Realizador (iPad): cámaras por Bonjour + compositor de efectos
+// El compositor genera el programa una sola vez y alimenta a la vez la
+// pantalla y la grabación: todo efecto se ve y se graba.
+
+struct Transicion {
+    var desde: String
+    var tipo: String
+    var inicio: Date
+    var duracion: Double
+}
 
 final class RealizadorModelo: ObservableObject {
     @Published var imagenes: [String: UIImage] = [:]
     @Published var nombres: [String: String] = [:]
     @Published var programa: String? = nil
+    @Published var programaImagen: UIImage? = nil
     @Published var grabando = false
     @Published var segundosGrabacion = 0
     @Published var mensaje: String? = nil
+    @Published var bpm = 0
+    // Efectos (fase 1)
+    @Published var transicionTipo = "Stinger"
+    @Published var layout = "Solo"
+    @Published var filtro = "Natural"
+    @Published var logoVisible = true
+    @Published var rotuloVisible = true
+    @Published var beatActivo = false
+    @Published var espectroVisible = true
+    @Published var empujeActivo = false
+    @Published var zoomNivel: Double = 1.0
+    @Published var tituloTema = ""
+
     private let grabador = Grabador()
+    private let monitor = MonitorAudio()
     private var temporizador: Timer?
+    private var bucle: Timer?
     private var navegador: NWBrowser?
     private var conexiones: [String: NWConnection] = [:]
     private var extremos: [String: NWEndpoint] = [:]
     private let cola = DispatchQueue(label: "realizador.red")
+    private let colaComponer = DispatchQueue(label: "realizador.compositor")
+    private var componiendo = false
+    private var contadores: [String: Int] = [:]
+    private var cacheFiltro: [String: (n: Int, filtro: String, cg: CGImage)] = [:]
+    private let contextoCI = CIContext(options: [.useSoftwareRenderer: false])
+    private var transicion: Transicion? = nil
+    private var introInicio: Date? = nil
+    private var rotuloDesde = Date()
+    private var espectro: [Float] = Array(repeating: 0, count: 24)
+    private var ultimoBeat = Date.distantPast
+    private lazy var logo: UIImage? = {
+        if let ruta = Bundle.main.path(forResource: "logo-viper33", ofType: "jpg") {
+            return UIImage(contentsOfFile: ruta)
+        }
+        return UIImage(named: "logo-viper33")
+    }()
 
     func arrancar() {
         UIApplication.shared.isIdleTimerDisabled = true
+        monitor.alRecibirAudio = { [weak self] buffer in
+            self?.grabador.anadirAudio(buffer)
+        }
+        monitor.alAnalizar = { [weak self] espectro, bpm, beat in
+            guard let self else { return }
+            self.espectro = espectro
+            if beat { self.ultimoBeat = Date() }
+            if bpm != self.bpm { DispatchQueue.main.async { self.bpm = bpm } }
+        }
+        monitor.arrancar { [weak self] ok in
+            if !ok {
+                DispatchQueue.main.async {
+                    self?.mensaje = "⚠️ Sin micrófono: no habrá sonido, beat ni espectro"
+                }
+            }
+        }
+        bucle = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
+            self?.componer()
+        }
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         let nav = NWBrowser(for: .bonjour(type: "_multicam._tcp", domain: nil), using: params)
@@ -63,7 +124,6 @@ final class RealizadorModelo: ObservableObject {
                     if self.conexiones[nombre] == nil { self.conectar(nombre: nombre) }
                 }
             }
-            // Cámaras que ya no se anuncian: cerrar y olvidar
             for nombre in Array(self.extremos.keys) where !vistos.contains(nombre) {
                 self.extremos[nombre] = nil
                 self.conexiones[nombre]?.cancel()
@@ -76,13 +136,34 @@ final class RealizadorModelo: ObservableObject {
         }
         nav.stateUpdateHandler = { [weak self] estado in
             if case .failed = estado {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.arrancar() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.arrancarRed() }
+            }
+        }
+        nav.start(queue: cola)
+    }
+
+    private func arrancarRed() {
+        navegador?.cancel()
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let nav = NWBrowser(for: .bonjour(type: "_multicam._tcp", domain: nil), using: params)
+        navegador = nav
+        nav.browseResultsChangedHandler = { [weak self] resultados, _ in
+            guard let self else { return }
+            for r in resultados {
+                if case let .service(nombre, _, _, _) = r.endpoint {
+                    self.extremos[nombre] = r.endpoint
+                    DispatchQueue.main.async { self.nombres[nombre] = nombre }
+                    if self.conexiones[nombre] == nil { self.conectar(nombre: nombre) }
+                }
             }
         }
         nav.start(queue: cola)
     }
 
     func parar() {
+        bucle?.invalidate(); bucle = nil
+        monitor.parar()
         navegador?.cancel(); navegador = nil
         conexiones.values.forEach { $0.cancel() }
         conexiones.removeAll(); extremos.removeAll()
@@ -106,7 +187,6 @@ final class RealizadorModelo: ObservableObject {
             case .failed, .cancelled:
                 if self.conexiones[nombre] === con { self.conexiones[nombre] = nil }
                 DispatchQueue.main.async { self.imagenes[nombre] = nil }
-                // Reintento si la cámara sigue anunciándose
                 self.cola.asyncAfter(deadline: .now() + 2) {
                     if self.extremos[nombre] != nil { self.conectar(nombre: nombre) }
                 }
@@ -132,6 +212,19 @@ final class RealizadorModelo: ObservableObject {
         conexiones[nombre]?.send(content: Data([0x47]), completion: .contentProcessed { _ in })
     }
 
+    func cambiarPrograma(_ clave: String) {
+        guard clave != programa else { return }
+        if let actual = programa, imagenes[actual] != nil, transicionTipo != "Corte" {
+            let dur: Double = transicionTipo == "Stinger" ? 0.7
+                : (transicionTipo == "Glitch" ? 0.35 : 0.45)
+            transicion = Transicion(desde: actual, tipo: transicionTipo,
+                                    inicio: Date(), duracion: dur)
+        }
+        programa = clave
+    }
+
+    func rotuloCambiado() { rotuloDesde = Date() }
+
     func alternarGrabacion() {
         if grabando {
             grabando = false
@@ -149,12 +242,14 @@ final class RealizadorModelo: ObservableObject {
                     guard let self else { return }
                     if ok {
                         self.grabando = true
+                        self.introInicio = Date()
+                        self.rotuloDesde = Date().addingTimeInterval(2.0)
                         self.segundosGrabacion = 0
                         self.temporizador = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
                             self.segundosGrabacion += 1
                         }
                     } else {
-                        self.mensaje = "⚠️ Sin permiso de micrófono o Fotos"
+                        self.mensaje = "⚠️ Sin permiso de Fotos"
                     }
                 }
             }
@@ -172,16 +267,304 @@ final class RealizadorModelo: ObservableObject {
                 guard let jpeg, let img = UIImage(data: jpeg) else { con.cancel(); return }
                 DispatchQueue.main.async {
                     self.imagenes[nombre] = img
+                    self.contadores[nombre, default: 0] += 1
                     if self.programa == nil { self.programa = nombre }
-                }
-                if self.grabando, self.programa == nombre {
-                    self.grabador.anadirFrame(jpeg: jpeg)
                 }
                 self.leerCabecera(nombre: nombre, con: con)
             }
         }
     }
+
+    // MARK: Compositor
+
+    private func imagenFiltrada(_ clave: String, _ img: UIImage, _ n: Int) -> CGImage? {
+        if filtro == "Natural" { return img.cgImage }
+        if let c = cacheFiltro[clave], c.n == n, c.filtro == filtro { return c.cg }
+        guard let ci = CIImage(image: img) else { return img.cgImage }
+        var salida = ci
+        switch filtro {
+        case "Neón":
+            salida = ci.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 1.7, kCIInputContrastKey: 1.15,
+                kCIInputBrightnessKey: 0.02])
+                .applyingFilter("CIHueAdjust", parameters: [kCIInputAngleKey: 0.15])
+        case "Dorado":
+            salida = ci.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 1.15, kCIInputContrastKey: 1.08])
+                .applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: 1.12, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: 1.0, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: 0.82, w: 0)])
+                .applyingFilter("CIVignette", parameters: [
+                    kCIInputIntensityKey: 0.7, kCIInputRadiusKey: 1.6])
+        case "B/N":
+            salida = ci.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 0.0, kCIInputContrastKey: 1.25])
+        default: break
+        }
+        let cg = contextoCI.createCGImage(salida, from: salida.extent) ?? img.cgImage
+        if let cg { cacheFiltro[clave] = (n, filtro, cg) }
+        return cg
+    }
+
+    private func componer() {
+        guard !componiendo, let clave = programa, let imgDestino = imagenes[clave] else { return }
+        componiendo = true
+        // Foto del estado para componer fuera del hilo principal
+        let estado = (
+            clave: clave, destino: imgDestino, nDestino: contadores[clave] ?? 0,
+            imagenes: imagenes, contadores: contadores, transicion: transicion,
+            layout: layout, filtro: filtro, logoVisible: logoVisible,
+            rotuloVisible: rotuloVisible, titulo: tituloTema,
+            beatActivo: beatActivo, espectroVisible: espectroVisible,
+            empuje: empujeActivo, zoom: zoomNivel, espectro: espectro,
+            ultimoBeat: ultimoBeat, introInicio: introInicio,
+            rotuloDesde: rotuloDesde, grabando: grabando)
+        colaComponer.async { [weak self] in
+            guard let self else { return }
+            let resultado = self.dibujarPrograma(estado)
+            if estado.grabando, let cg = resultado.cgImage {
+                self.grabador.anadirFrame(cgImage: cg)
+            }
+            DispatchQueue.main.async {
+                self.programaImagen = resultado
+                self.componiendo = false
+                if let t = self.transicion,
+                   Date().timeIntervalSince(t.inicio) >= t.duracion {
+                    self.transicion = nil
+                }
+            }
+        }
+    }
+
+    private typealias Estado = (
+        clave: String, destino: UIImage, nDestino: Int,
+        imagenes: [String: UIImage], contadores: [String: Int],
+        transicion: Transicion?, layout: String, filtro: String,
+        logoVisible: Bool, rotuloVisible: Bool, titulo: String,
+        beatActivo: Bool, espectroVisible: Bool, empuje: Bool,
+        zoom: Double, espectro: [Float], ultimoBeat: Date,
+        introInicio: Date?, rotuloDesde: Date, grabando: Bool)
+
+    private func dibujarPrograma(_ e: Estado) -> UIImage {
+        let W: CGFloat = 720, H: CGFloat = 1280
+        let ahora = Date()
+        let dorado = UIColor(red: 0.85, green: 0.65, blue: 0.25, alpha: 1)
+        guard let cgDestino = imagenFiltrada(e.clave, e.destino, e.nDestino) else {
+            return e.destino
+        }
+        let otraClave = e.imagenes.keys.sorted().first { $0 != e.clave }
+        var cgOtra: CGImage? = nil
+        if let ok = otraClave, let oi = e.imagenes[ok] {
+            cgOtra = imagenFiltrada(ok, oi, e.contadores[ok] ?? 0)
+        }
+        var cgDesde: CGImage? = nil
+        var progreso: CGFloat = 1
+        if let t = e.transicion {
+            progreso = CGFloat(min(1, ahora.timeIntervalSince(t.inicio) / t.duracion))
+            if let di = e.imagenes[t.desde] {
+                cgDesde = imagenFiltrada(t.desde, di, e.contadores[t.desde] ?? 0)
+            }
+        }
+        // Zoom: nivel manual + empuje lento + pulso al beat
+        var zoom = CGFloat(e.zoom)
+        if e.empuje {
+            let fase = ahora.timeIntervalSince1970.truncatingRemainder(dividingBy: 16) / 16
+            zoom *= 1 + 0.12 * CGFloat(fase < 0.5 ? fase * 2 : 2 - fase * 2)
+        }
+        let dtBeat = ahora.timeIntervalSince(e.ultimoBeat)
+        if e.beatActivo, dtBeat < 0.4 {
+            zoom *= 1 + 0.05 * CGFloat(exp(-dtBeat * 8))
+        }
+        let introP: CGFloat? = e.introInicio.map {
+            CGFloat(ahora.timeIntervalSince($0) / 2.0)
+        }.flatMap { $0 < 1 ? $0 : nil }
+
+        let formato = UIGraphicsImageRendererFormat()
+        formato.scale = 1
+        formato.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: W, height: H),
+                                               format: formato)
+        return renderer.image { ctx in
+            let c = ctx.cgContext
+            UIColor.black.setFill()
+            c.fill(CGRect(x: 0, y: 0, width: W, height: H))
+
+            func dibujar(_ cg: CGImage, en rect: CGRect, zoom: CGFloat = 1,
+                          alfa: CGFloat = 1) {
+                c.saveGState()
+                c.clip(to: rect)
+                c.setAlpha(alfa)
+                let iw = CGFloat(cg.width), ih = CGFloat(cg.height)
+                let escala = max(rect.width / iw, rect.height / ih) * zoom
+                let dw = iw * escala, dh = ih * escala
+                let destino = CGRect(x: rect.midX - dw / 2, y: rect.midY - dh / 2,
+                                     width: dw, height: dh)
+                // CGImage en contexto UIKit: voltear Y
+                c.translateBy(x: 0, y: destino.maxY)
+                c.scaleBy(x: 1, y: -1)
+                c.draw(cg, in: CGRect(x: destino.minX, y: 0,
+                                      width: destino.width, height: destino.height))
+                c.restoreGState()
+            }
+            let completo = CGRect(x: 0, y: 0, width: W, height: H)
+
+            if let p = introP {
+                // Intro con logo: negro, logo que crece, fundido al programa
+                if p > 0.75 { dibujar(cgDestino, en: completo, zoom: zoom,
+                                       alfa: (p - 0.75) / 0.25) }
+                let alfaLogo = p < 0.15 ? p / 0.15 : (p > 0.75 ? 1 - (p - 0.75) / 0.25 : 1)
+                if let logo {
+                    let lado = 560 * (0.92 + 0.08 * p)
+                    c.saveGState()
+                    c.setAlpha(alfaLogo)
+                    c.setBlendMode(.screen)
+                    logo.draw(in: CGRect(x: (W - lado) / 2, y: (H - lado) / 2 - 60,
+                                         width: lado, height: lado))
+                    c.restoreGState()
+                }
+                let texto = "MULTICAM" as NSString
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 44, weight: .bold),
+                    .foregroundColor: dorado.withAlphaComponent(alfaLogo),
+                    .kern: 12]
+                let ts = texto.size(withAttributes: attrs)
+                texto.draw(at: CGPoint(x: (W - ts.width) / 2, y: H / 2 + 260),
+                           withAttributes: attrs)
+                return
+            }
+
+            // Base: transición o layout
+            if let t = e.transicion, let desde = cgDesde, progreso < 1 {
+                let p = progreso
+                switch t.tipo {
+                case "Fundido":
+                    dibujar(desde, en: completo, zoom: zoom)
+                    dibujar(cgDestino, en: completo, zoom: zoom, alfa: p)
+                case "Barrido":
+                    dibujar(desde, en: completo, zoom: zoom)
+                    dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W * p, height: H),
+                            zoom: zoom)
+                    dorado.setFill()
+                    c.fill(CGRect(x: W * p - 3, y: 0, width: 6, height: H))
+                case "Zoom":
+                    dibujar(desde, en: completo, zoom: zoom)
+                    dibujar(cgDestino, en: completo,
+                            zoom: zoom * (1.3 - 0.3 * p), alfa: p)
+                case "Flash":
+                    dibujar(cgDestino, en: completo, zoom: zoom)
+                    UIColor.white.withAlphaComponent(sin(p * .pi) * 0.95).setFill()
+                    c.fill(completo)
+                case "Glitch":
+                    let fuerza = (1 - p) * 36
+                    let tiras = 14
+                    for i in 0..<tiras {
+                        let y = H * CGFloat(i) / CGFloat(tiras)
+                        let h = H / CGFloat(tiras)
+                        let dx = CGFloat.random(in: -fuerza...fuerza)
+                        dibujar(cgDestino,
+                                en: CGRect(x: dx, y: y, width: W, height: h + 1),
+                                zoom: zoom)
+                    }
+                    UIColor.red.withAlphaComponent(0.16 * (1 - p)).setFill()
+                    c.fill(CGRect(x: 0, y: H * 0.3, width: W, height: 90))
+                    UIColor.cyan.withAlphaComponent(0.16 * (1 - p)).setFill()
+                    c.fill(CGRect(x: 0, y: H * 0.62, width: W, height: 70))
+                case "Stinger":
+                    dibujar(p < 0.5 ? desde : cgDestino, en: completo, zoom: zoom)
+                    let bx = -W + p * 2 * W
+                    let banda = CGRect(x: bx, y: 0, width: W, height: H)
+                    UIColor(red: 0.08, green: 0.06, blue: 0.02, alpha: 1).setFill()
+                    c.fill(banda)
+                    dorado.setFill()
+                    c.fill(CGRect(x: bx, y: 0, width: 10, height: H))
+                    c.fill(CGRect(x: bx + W - 10, y: 0, width: 10, height: H))
+                    if let logo {
+                        c.saveGState()
+                        c.clip(to: banda)
+                        c.setBlendMode(.screen)
+                        let lado: CGFloat = 620
+                        logo.draw(in: CGRect(x: bx + (W - lado) / 2,
+                                             y: (H - lado) / 2,
+                                             width: lado, height: lado))
+                        c.restoreGState()
+                    }
+                default:
+                    dibujar(cgDestino, en: completo, zoom: zoom)
+                }
+            } else if e.layout == "PiP", let otra = cgOtra {
+                dibujar(cgDestino, en: completo, zoom: zoom)
+                let pip = CGRect(x: W - 216 - 24, y: H - 384 - 210, width: 216, height: 384)
+                dorado.setFill()
+                c.fill(pip.insetBy(dx: -4, dy: -4))
+                dibujar(otra, en: pip)
+            } else if e.layout == "Partida", let otra = cgOtra {
+                dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W, height: H / 2),
+                        zoom: zoom)
+                dibujar(otra, en: CGRect(x: 0, y: H / 2, width: W, height: H / 2))
+                dorado.setFill()
+                c.fill(CGRect(x: 0, y: H / 2 - 3, width: W, height: 6))
+            } else {
+                dibujar(cgDestino, en: completo, zoom: zoom)
+            }
+
+            // Flash al beat
+            if e.beatActivo, dtBeat < 0.18 {
+                UIColor.white.withAlphaComponent(0.28 * (1 - dtBeat / 0.18)).setFill()
+                c.fill(completo)
+            }
+
+            // Logo en esquina (screen: el negro del logo desaparece)
+            if e.logoVisible, let logo {
+                c.saveGState()
+                c.setAlpha(0.92)
+                c.setBlendMode(.screen)
+                logo.draw(in: CGRect(x: W - 170, y: 26, width: 150, height: 150))
+                c.restoreGState()
+            }
+
+            // Rótulo inferior animado
+            var baseEspectro = H - 26
+            if e.rotuloVisible {
+                let p = min(1, max(0, ahora.timeIntervalSince(e.rotuloDesde) / 0.5))
+                let suave = 1 - pow(1 - p, 3)
+                let x = -W * CGFloat(1 - suave)
+                let y = H - 178
+                UIColor.black.withAlphaComponent(0.55).setFill()
+                c.fill(CGRect(x: x, y: y, width: W, height: 118))
+                dorado.setFill()
+                c.fill(CGRect(x: x, y: y, width: 10, height: 118))
+                let titulo = (e.titulo.isEmpty ? "VIPER33" : e.titulo) as NSString
+                titulo.draw(at: CGPoint(x: x + 34, y: y + 14), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 40, weight: .bold),
+                    .foregroundColor: UIColor.white])
+                ("Elegancia en la cabina. Emoción en la pista." as NSString)
+                    .draw(at: CGPoint(x: x + 34, y: y + 68), withAttributes: [
+                        .font: UIFont.systemFont(ofSize: 25, weight: .medium),
+                        .foregroundColor: dorado])
+                baseEspectro = y - 16
+            }
+
+            // Espectro abajo
+            if e.espectroVisible {
+                let n = e.espectro.count
+                let ancho = (W - 48) / CGFloat(n)
+                for i in 0..<n {
+                    let v = CGFloat(min(1, e.espectro[i]))
+                    let h = max(3, v * 110)
+                    let rect = CGRect(x: 24 + CGFloat(i) * ancho + 1,
+                                      y: baseEspectro - h,
+                                      width: ancho - 2, height: h)
+                    (i % 4 == 0 ? UIColor.white : dorado)
+                        .withAlphaComponent(0.85).setFill()
+                    c.fill(rect)
+                }
+            }
+        }
+    }
 }
+
+// MARK: - Vista del realizador
 
 struct RealizadorView: View {
     var volver: () -> Void
@@ -211,8 +594,9 @@ struct RealizadorView: View {
                         } else {
                             programaView
                             HStack(spacing: 6) { previas }
-                                .frame(height: geo.size.height * 0.24)
+                                .frame(height: geo.size.height * 0.20)
                         }
+                        panelEfectos
                         barraGrabacion
                     }.padding(6)
                 }
@@ -227,20 +611,27 @@ struct RealizadorView: View {
 
     @ViewBuilder private var programaView: some View {
         ZStack(alignment: .bottomLeading) {
-            if let clave = m.programa, let img = m.imagenes[clave] {
+            if let img = m.programaImagen {
                 Image(uiImage: img).resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(RoundedRectangle(cornerRadius: 10)
                         .stroke(Color.red, lineWidth: 3))
-                HStack {
+            }
+            HStack {
+                if let clave = m.programa {
                     Text("🔴 PROGRAMA · \(m.nombres[clave] ?? clave)")
                         .font(.headline).padding(8)
                         .background(.black.opacity(0.6)).foregroundStyle(.white).cornerRadius(8)
                     Button("🔄 Girar cámara") { m.girar(nombre: clave) }
                         .font(.headline).padding(8).background(Color.orange)
                         .foregroundStyle(.white).cornerRadius(8)
-                }.padding(10)
-            }
+                }
+                if m.bpm > 0 {
+                    Text("🥁 \(m.bpm) BPM")
+                        .font(.headline).padding(8)
+                        .background(.black.opacity(0.6)).foregroundStyle(.yellow).cornerRadius(8)
+                }
+            }.padding(10)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -260,7 +651,60 @@ struct RealizadorView: View {
                     .padding(8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onTapGesture { m.programa = clave }
+            .onTapGesture { m.cambiarPrograma(clave) }
+        }
+    }
+
+    private func chip(_ texto: String, activo: Bool, accion: @escaping () -> Void) -> some View {
+        Button(texto, action: accion)
+            .font(.headline).padding(.horizontal, 14).padding(.vertical, 10)
+            .background(activo ? Color.orange : Color.gray.opacity(0.35))
+            .foregroundStyle(.white).cornerRadius(10)
+    }
+
+    @ViewBuilder private var panelEfectos: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text("Transición").foregroundStyle(.gray).font(.subheadline)
+                    ForEach(["Corte", "Fundido", "Barrido", "Zoom", "Flash", "Glitch", "Stinger"],
+                            id: \.self) { t in
+                        chip(t, activo: m.transicionTipo == t) { m.transicionTipo = t }
+                    }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text("Vista").foregroundStyle(.gray).font(.subheadline)
+                    ForEach(["Solo", "PiP", "Partida"], id: \.self) { t in
+                        chip(t, activo: m.layout == t) { m.layout = t }
+                    }
+                    Text("Filtro").foregroundStyle(.gray).font(.subheadline)
+                    ForEach(["Natural", "Neón", "Dorado", "B/N"], id: \.self) { t in
+                        chip(t, activo: m.filtro == t) { m.filtro = t }
+                    }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    chip("🏷️ Logo", activo: m.logoVisible) { m.logoVisible.toggle() }
+                    chip("📝 Rótulo", activo: m.rotuloVisible) {
+                        m.rotuloVisible.toggle(); m.rotuloCambiado()
+                    }
+                    chip("⚡ Beat", activo: m.beatActivo) { m.beatActivo.toggle() }
+                    chip("📊 Espectro", activo: m.espectroVisible) { m.espectroVisible.toggle() }
+                    chip("🎥 Empuje", activo: m.empujeActivo) { m.empujeActivo.toggle() }
+                    chip("🔍 −", activo: false) {
+                        m.zoomNivel = max(1.0, m.zoomNivel - 0.15)
+                    }
+                    chip("🔍 +", activo: false) {
+                        m.zoomNivel = min(2.2, m.zoomNivel + 0.15)
+                    }
+                    TextField("Título del tema", text: $m.tituloTema)
+                        .textFieldStyle(.roundedBorder).frame(width: 230)
+                        .onSubmit { m.rotuloCambiado() }
+                }
+            }
         }
     }
 
@@ -285,6 +729,280 @@ struct RealizadorView: View {
     }
 }
 
+// MARK: - Monitor de audio del iPad: espectro, beat y BPM + paso al grabador
+
+final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    var alRecibirAudio: ((CMSampleBuffer) -> Void)?
+    var alAnalizar: (([Float], Int, Bool) -> Void)?
+    private var sesion = AVCaptureSession()
+    private let cola = DispatchQueue(label: "monitor.audio")
+    private let fftSetup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))
+    private var ventana = [Float](repeating: 0, count: 1024)
+    private var ultimasMuestras = [Float](repeating: 0, count: 1024)
+    private var espectroSuave = [Float](repeating: 0, count: 24)
+    private var energiaMedia: Float = 0.001
+    private var ultimoBeat = Date.distantPast
+    private var intervalos: [Double] = []
+
+    override init() {
+        super.init()
+        vDSP_hann_window(&ventana, 1024, Int32(vDSP_HANN_NORM))
+    }
+
+    func arrancar(fin: @escaping (Bool) -> Void) {
+        AVCaptureDevice.requestAccess(for: .audio) { ok in
+            guard ok else { fin(false); return }
+            self.cola.async { fin(self.configurar()) }
+        }
+    }
+
+    private func configurar() -> Bool {
+        let sesionAV = AVAudioSession.sharedInstance()
+        try? sesionAV.setCategory(.playAndRecord, mode: .default,
+                                  options: [.defaultToSpeaker, .allowBluetooth])
+        try? sesionAV.setActive(true)
+        if let usb = sesionAV.availableInputs?.first(where: { $0.portType == .usbAudio }) {
+            try? sesionAV.setPreferredInput(usb)
+        }
+        sesion = AVCaptureSession()
+        guard let micro = AVCaptureDevice.default(for: .audio),
+              let entrada = try? AVCaptureDeviceInput(device: micro),
+              sesion.canAddInput(entrada) else { return false }
+        sesion.addInput(entrada)
+        let salida = AVCaptureAudioDataOutput()
+        salida.setSampleBufferDelegate(self, queue: cola)
+        guard sesion.canAddOutput(salida) else { return false }
+        sesion.addOutput(salida)
+        sesion.startRunning()
+        return true
+    }
+
+    func parar() {
+        cola.async { self.sesion.stopRunning() }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        alRecibirAudio?(sampleBuffer)
+        analizar(sampleBuffer)
+    }
+
+    private func analizar(_ buffer: CMSampleBuffer) {
+        guard let formato = CMSampleBufferGetFormatDescription(buffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formato)?.pointee,
+              let bloque = CMSampleBufferGetDataBuffer(buffer) else { return }
+        var longitud = 0
+        var puntero: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(bloque, atOffset: 0, lengthAtOffsetOut: nil,
+                                          totalLengthOut: &longitud,
+                                          dataPointerOut: &puntero) == noErr,
+              let puntero, longitud > 0 else { return }
+        let canales = max(1, Int(asbd.mChannelsPerFrame))
+        let esFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        var muestras: [Float] = []
+        if esFloat {
+            let total = longitud / 4
+            puntero.withMemoryRebound(to: Float.self, capacity: total) { p in
+                var i = 0
+                while i < total { muestras.append(p[i]); i += canales }
+            }
+        } else {
+            let total = longitud / 2
+            puntero.withMemoryRebound(to: Int16.self, capacity: total) { p in
+                var i = 0
+                while i < total { muestras.append(Float(p[i]) / 32768); i += canales }
+            }
+        }
+        guard !muestras.isEmpty else { return }
+        ultimasMuestras.append(contentsOf: muestras)
+        if ultimasMuestras.count > 1024 {
+            ultimasMuestras.removeFirst(ultimasMuestras.count - 1024)
+        }
+        guard ultimasMuestras.count == 1024, let fftSetup else { return }
+
+        var real = [Float](repeating: 0, count: 512)
+        var imag = [Float](repeating: 0, count: 512)
+        var entrada = [Float](repeating: 0, count: 1024)
+        vDSP_vmul(ultimasMuestras, 1, ventana, 1, &entrada, 1, 1024)
+        real.withUnsafeMutableBufferPointer { rp in
+            imag.withUnsafeMutableBufferPointer { ip in
+                var split = DSPSplitComplex(realp: rp.baseAddress!,
+                                            imagp: ip.baseAddress!)
+                entrada.withUnsafeBufferPointer { ep in
+                    ep.baseAddress!.withMemoryRebound(to: DSPComplex.self,
+                                                      capacity: 512) { cp in
+                        vDSP_ctoz(cp, 2, &split, 1, 512)
+                    }
+                }
+                vDSP_fft_zrip(fftSetup, &split, 1, 10, FFTDirection(kFFTDirection_Forward))
+                var mags = [Float](repeating: 0, count: 512)
+                vDSP_zvmags(&split, 1, &mags, 1, 512)
+                procesar(mags: mags, frecuencia: asbd.mSampleRate)
+            }
+        }
+    }
+
+    private func procesar(mags: [Float], frecuencia: Double) {
+        let sr = frecuencia > 0 ? frecuencia : 44100
+        let hzPorBin = sr / 1024
+        // Espectro: 24 barras logarítmicas 40 Hz - 12 kHz
+        var barras = [Float](repeating: 0, count: 24)
+        for i in 0..<24 {
+            let f0 = 40 * pow(12000.0 / 40.0, Double(i) / 24)
+            let f1 = 40 * pow(12000.0 / 40.0, Double(i + 1) / 24)
+            let b0 = max(1, Int(f0 / hzPorBin)), b1 = max(b0 + 1, Int(f1 / hzPorBin))
+            var suma: Float = 0
+            for b in b0..<min(b1, 512) { suma += mags[b] }
+            let media = suma / Float(max(1, min(b1, 512) - b0))
+            let db = 10 * log10(max(media, 1e-12))
+            barras[i] = min(1, max(0, (db + 55) / 55))
+        }
+        for i in 0..<24 {
+            espectroSuave[i] = max(barras[i], espectroSuave[i] * 0.82)
+        }
+        // Beat: energía de graves (40-250 Hz) contra su media
+        let bGrave0 = max(1, Int(40 / hzPorBin))
+        let bGrave1 = max(bGrave0 + 1, Int(250 / hzPorBin))
+        var graves: Float = 0
+        for b in bGrave0..<min(bGrave1, 512) { graves += mags[b] }
+        graves /= Float(max(1, min(bGrave1, 512) - bGrave0))
+        let ahora = Date()
+        var beat = false
+        if graves > energiaMedia * 2.2, graves > 0.0005,
+           ahora.timeIntervalSince(ultimoBeat) > 0.28 {
+            beat = true
+            let intervalo = ahora.timeIntervalSince(ultimoBeat)
+            if intervalo < 1.2 {
+                intervalos.append(intervalo)
+                if intervalos.count > 8 { intervalos.removeFirst() }
+            }
+            ultimoBeat = ahora
+        }
+        energiaMedia = energiaMedia * 0.96 + graves * 0.04
+        var bpm = 0
+        if intervalos.count >= 3 {
+            let ordenados = intervalos.sorted()
+            let mediana = ordenados[ordenados.count / 2]
+            if mediana > 0 { bpm = Int((60 / mediana).rounded()) }
+        }
+        alAnalizar?(espectroSuave, bpm, beat)
+    }
+}
+
+// MARK: - Grabador: programa compuesto 9:16 + audio del monitor -> Fotos
+
+final class Grabador {
+    private var escritor: AVAssetWriter?
+    private var entradaVideo: AVAssetWriterInput?
+    private var adaptador: AVAssetWriterInputPixelBufferAdaptor?
+    private var entradaAudio: AVAssetWriterInput?
+    private var urlSalida: URL?
+    private var inicioPared = Date()
+    private var inicioHost = CMTime.zero
+    private var ultimoPTS = CMTime.negativeInfinity
+    private let cola = DispatchQueue(label: "grabador")
+    private let contextoCI = CIContext(options: [.useSoftwareRenderer: false])
+    private(set) var grabando = false
+
+    func arrancar(fin: @escaping (Bool) -> Void) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { estado in
+            guard estado == .authorized || estado == .limited else {
+                fin(false); return
+            }
+            self.cola.async { fin(self.configurar()) }
+        }
+    }
+
+    private func configurar() -> Bool {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sesion-\(Int(Date().timeIntervalSince1970)).mp4")
+        guard let esc = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return false }
+        let ajustesVideo: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 720, AVVideoHeightKey: 1280,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 4_000_000]
+        ]
+        let ev = AVAssetWriterInput(mediaType: .video, outputSettings: ajustesVideo)
+        ev.expectsMediaDataInRealTime = true
+        let ad = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: ev,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 720,
+                kCVPixelBufferHeightKey as String: 1280])
+        let ajustesAudio: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 44100, AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 128000]
+        let ea = AVAssetWriterInput(mediaType: .audio, outputSettings: ajustesAudio)
+        ea.expectsMediaDataInRealTime = true
+        guard esc.canAdd(ev), esc.canAdd(ea) else { return false }
+        esc.add(ev); esc.add(ea)
+        escritor = esc; entradaVideo = ev; adaptador = ad; entradaAudio = ea
+        urlSalida = url
+        inicioPared = Date()
+        inicioHost = CMClockGetTime(CMClockGetHostTimeClock())
+        ultimoPTS = .negativeInfinity
+        guard esc.startWriting() else { return false }
+        esc.startSession(atSourceTime: .zero)
+        grabando = true
+        return true
+    }
+
+    func anadirFrame(cgImage: CGImage) {
+        let pts = CMTime(seconds: Date().timeIntervalSince(inicioPared),
+                         preferredTimescale: 600)
+        cola.async {
+            guard self.grabando, let ev = self.entradaVideo, ev.isReadyForMoreMediaData,
+                  let ad = self.adaptador, pts > self.ultimoPTS else { return }
+            var buffer: CVPixelBuffer?
+            if let pool = ad.pixelBufferPool {
+                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+            }
+            guard let buffer else { return }
+            self.contextoCI.render(CIImage(cgImage: cgImage), to: buffer)
+            if ad.append(buffer, withPresentationTime: pts) { self.ultimoPTS = pts }
+        }
+    }
+
+    func anadirAudio(_ sampleBuffer: CMSampleBuffer) {
+        cola.async {
+            guard self.grabando, let ea = self.entradaAudio,
+                  ea.isReadyForMoreMediaData else { return }
+            let ptsOriginal = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let pts = CMTimeSubtract(ptsOriginal, self.inicioHost)
+            guard pts >= .zero else { return }
+            var copia: CMSampleBuffer?
+            var tiempo = CMSampleTimingInfo(
+                duration: CMSampleBufferGetDuration(sampleBuffer),
+                presentationTimeStamp: pts,
+                decodeTimeStamp: .invalid)
+            guard CMSampleBufferCreateCopyWithNewTiming(
+                    allocator: nil, sampleBuffer: sampleBuffer,
+                    sampleTimingEntryCount: 1, sampleTimingArray: &tiempo,
+                    sampleBufferOut: &copia) == noErr, let copia else { return }
+            ea.append(copia)
+        }
+    }
+
+    func parar(fin: @escaping (Bool) -> Void) {
+        cola.async {
+            guard self.grabando, let esc = self.escritor, let url = self.urlSalida else {
+                fin(false); return
+            }
+            self.grabando = false
+            self.entradaVideo?.markAsFinished()
+            self.entradaAudio?.markAsFinished()
+            esc.finishWriting {
+                guard esc.status == .completed else { fin(false); return }
+                PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                } completionHandler: { ok, _ in fin(ok) }
+            }
+        }
+    }
+}
 // MARK: - Cámara (iPhone): se anuncia por Bonjour y envía JPEG por wifi, sin audio
 
 final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -500,145 +1218,3 @@ struct CamaraView: View {
     }
 }
 
-// MARK: - Grabador: programa 9:16 (720x1280) + audio de la entrada del iPad -> Fotos
-
-final class Grabador: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
-    private var escritor: AVAssetWriter?
-    private var entradaVideo: AVAssetWriterInput?
-    private var adaptador: AVAssetWriterInputPixelBufferAdaptor?
-    private var entradaAudio: AVAssetWriterInput?
-    private var sesionAudio = AVCaptureSession()
-    private var urlSalida: URL?
-    private var inicioPared = Date()
-    private var inicioHost = CMTime.zero
-    private var ultimoPTS = CMTime.negativeInfinity
-    private let cola = DispatchQueue(label: "grabador")
-    private let contextoCI = CIContext(options: [.useSoftwareRenderer: false])
-    private(set) var grabando = false
-
-    func arrancar(fin: @escaping (Bool) -> Void) {
-        AVCaptureDevice.requestAccess(for: .audio) { okAudio in
-            PHPhotoLibrary.requestAuthorization(for: .addOnly) { estado in
-                guard okAudio, estado == .authorized || estado == .limited else {
-                    fin(false); return
-                }
-                self.cola.async { fin(self.configurar()) }
-            }
-        }
-    }
-
-    private func configurar() -> Bool {
-        // Entrada de audio: USB (Opus) si está, si no micrófono del iPad
-        let sesionAV = AVAudioSession.sharedInstance()
-        try? sesionAV.setCategory(.playAndRecord, mode: .default,
-                                  options: [.defaultToSpeaker, .allowBluetooth])
-        try? sesionAV.setActive(true)
-        if let usb = sesionAV.availableInputs?.first(where: { $0.portType == .usbAudio }) {
-            try? sesionAV.setPreferredInput(usb)
-        }
-        sesionAudio = AVCaptureSession()
-        guard let micro = AVCaptureDevice.default(for: .audio),
-              let entradaMicro = try? AVCaptureDeviceInput(device: micro),
-              sesionAudio.canAddInput(entradaMicro) else { return false }
-        sesionAudio.addInput(entradaMicro)
-        let salidaAudio = AVCaptureAudioDataOutput()
-        salidaAudio.setSampleBufferDelegate(self, queue: cola)
-        guard sesionAudio.canAddOutput(salidaAudio) else { return false }
-        sesionAudio.addOutput(salidaAudio)
-
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sesion-\(Int(Date().timeIntervalSince1970)).mp4")
-        guard let esc = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return false }
-        let ajustesVideo: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: 720, AVVideoHeightKey: 1280,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 4_000_000]
-        ]
-        let ev = AVAssetWriterInput(mediaType: .video, outputSettings: ajustesVideo)
-        ev.expectsMediaDataInRealTime = true
-        let ad = AVAssetWriterInputPixelBufferAdaptor(
-            assetWriterInput: ev,
-            sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: 720,
-                kCVPixelBufferHeightKey as String: 1280])
-        let ajustesAudio: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 44100, AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 128000]
-        let ea = AVAssetWriterInput(mediaType: .audio, outputSettings: ajustesAudio)
-        ea.expectsMediaDataInRealTime = true
-        guard esc.canAdd(ev), esc.canAdd(ea) else { return false }
-        esc.add(ev); esc.add(ea)
-        escritor = esc; entradaVideo = ev; adaptador = ad; entradaAudio = ea
-        urlSalida = url
-        inicioPared = Date()
-        inicioHost = CMClockGetTime(CMClockGetHostTimeClock())
-        ultimoPTS = .negativeInfinity
-        guard esc.startWriting() else { return false }
-        esc.startSession(atSourceTime: .zero)
-        sesionAudio.startRunning()
-        grabando = true
-        return true
-    }
-
-    func anadirFrame(jpeg: Data) {
-        let pts = CMTime(seconds: Date().timeIntervalSince(inicioPared), preferredTimescale: 600)
-        cola.async {
-            guard self.grabando, let ev = self.entradaVideo, ev.isReadyForMoreMediaData,
-                  let ad = self.adaptador, pts > self.ultimoPTS,
-                  let imagen = CIImage(data: jpeg) else { return }
-            // Recorte centrado a 720x1280 (9:16)
-            let escala = max(720 / imagen.extent.width, 1280 / imagen.extent.height)
-            let escalada = imagen.transformed(by: CGAffineTransform(scaleX: escala, y: escala))
-            let x = (escalada.extent.width - 720) / 2 - escalada.extent.origin.x
-            let y = (escalada.extent.height - 1280) / 2 - escalada.extent.origin.y
-            let recortada = escalada.cropped(to: CGRect(x: x, y: y, width: 720, height: 1280))
-                .transformed(by: CGAffineTransform(translationX: -x, y: -y))
-            var buffer: CVPixelBuffer?
-            if let pool = ad.pixelBufferPool {
-                CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
-            }
-            guard let buffer else { return }
-            self.contextoCI.render(recortada, to: buffer)
-            if ad.append(buffer, withPresentationTime: pts) { self.ultimoPTS = pts }
-        }
-    }
-
-    func captureOutput(_ output: AVCaptureOutput,
-                       didOutput sampleBuffer: CMSampleBuffer,
-                       from connection: AVCaptureConnection) {
-        guard grabando, let ea = entradaAudio, ea.isReadyForMoreMediaData else { return }
-        let ptsOriginal = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        let pts = CMTimeSubtract(ptsOriginal, inicioHost)
-        guard pts >= .zero else { return }
-        var copia: CMSampleBuffer?
-        var tiempo = CMSampleTimingInfo(
-            duration: CMSampleBufferGetDuration(sampleBuffer),
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid)
-        guard CMSampleBufferCreateCopyWithNewTiming(
-                allocator: nil, sampleBuffer: sampleBuffer,
-                sampleTimingEntryCount: 1, sampleTimingArray: &tiempo,
-                sampleBufferOut: &copia) == noErr, let copia else { return }
-        ea.append(copia)
-    }
-
-    func parar(fin: @escaping (Bool) -> Void) {
-        cola.async {
-            guard self.grabando, let esc = self.escritor, let url = self.urlSalida else {
-                fin(false); return
-            }
-            self.grabando = false
-            self.sesionAudio.stopRunning()
-            self.entradaVideo?.markAsFinished()
-            self.entradaAudio?.markAsFinished()
-            esc.finishWriting {
-                guard esc.status == .completed else { fin(false); return }
-                PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-                } completionHandler: { ok, _ in fin(ok) }
-            }
-        }
-    }
-}
