@@ -20,6 +20,13 @@ func cargarLogoViper() -> UIImage? {
 
 let doradoViper = Color(red: 0.85, green: 0.65, blue: 0.25)
 
+// View.bold() es iOS 16; en Mac Catalyst iOS 15 (macOS 12) se omite.
+extension View {
+    @ViewBuilder func negrita() -> some View {
+        if #available(iOS 16.0, *) { self.bold() } else { self }
+    }
+}
+
 // videoRotationAngle es iOS 17; la versión Mac (Catalyst) baja a iOS 15
 // (= macOS 12, el Mac de Jose) y ahí se usa la orientación clásica.
 extension AVCaptureConnection {
@@ -63,7 +70,7 @@ struct ContentView: View {
                     Spacer().frame(height: 8)
                     Button { rol = "camara" } label: {
                         Label("Soy una cámara", systemImage: "video.fill")
-                            .font(.title3).bold().frame(maxWidth: 420)
+                            .font(.title3).negrita().frame(maxWidth: 420)
                             .padding(.vertical, 16)
                     }
                     .background(Color.white.opacity(0.10))
@@ -72,7 +79,7 @@ struct ContentView: View {
                         .stroke(Color.white.opacity(0.18), lineWidth: 1))
                     Button { rol = "realizador" } label: {
                         Label("Soy el realizador", systemImage: "slider.horizontal.3")
-                            .font(.title3).bold().frame(maxWidth: 420)
+                            .font(.title3).negrita().frame(maxWidth: 420)
                             .padding(.vertical, 16)
                     }
                     .background(doradoViper)
@@ -751,7 +758,7 @@ struct RealizadorView: View {
                                 programaView
                                 VStack(spacing: 10) {
                                     Text("CÁMARAS")
-                                        .font(.caption).bold().tracking(2)
+                                        .font(.caption).negrita().tracking(2)
                                         .foregroundStyle(.gray)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     previas
@@ -810,7 +817,7 @@ struct RealizadorView: View {
             Spacer()
             if m.bpm > 0 {
                 Label("\(m.bpm) BPM", systemImage: "metronome.fill")
-                    .font(.subheadline).bold()
+                    .font(.subheadline).negrita()
                     .padding(.horizontal, 12).padding(.vertical, 7)
                     .background(tarjeta).foregroundStyle(doradoViper).cornerRadius(20)
             }
@@ -819,7 +826,7 @@ struct RealizadorView: View {
                     Circle().fill(.red).frame(width: 10, height: 10)
                     Text(String(format: "%02d:%02d",
                                 m.segundosGrabacion / 60, m.segundosGrabacion % 60))
-                        .font(.subheadline).bold().monospacedDigit()
+                        .font(.subheadline).negrita().monospacedDigit()
                 }
                 .padding(.horizontal, 12).padding(.vertical, 7)
                 .background(Color.red.opacity(0.18)).foregroundStyle(.red)
@@ -837,18 +844,18 @@ struct RealizadorView: View {
             }
             HStack(spacing: 8) {
                 Text("PROGRAMA")
-                    .font(.caption).bold().tracking(1.5)
+                    .font(.caption).negrita().tracking(1.5)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(Color.red).foregroundStyle(.white).cornerRadius(7)
                 if let clave = m.programa {
                     Text(m.nombres[clave] ?? clave)
-                        .font(.subheadline).bold()
+                        .font(.subheadline).negrita()
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(.black.opacity(0.55)).foregroundStyle(.white)
                         .cornerRadius(7)
                     Button { m.girar(nombre: clave) } label: {
                         Label("Girar", systemImage: "arrow.triangle.2.circlepath.camera")
-                            .font(.subheadline).bold()
+                            .font(.subheadline).negrita()
                             .padding(.horizontal, 12).padding(.vertical, 7)
                             .background(.black.opacity(0.55))
                             .foregroundStyle(.white).cornerRadius(7)
@@ -877,7 +884,7 @@ struct RealizadorView: View {
                         .fill(enPrograma ? Color.red : Color.green)
                         .frame(width: 8, height: 8)
                     Text(m.nombres[clave] ?? clave)
-                        .font(.caption).bold().lineLimit(1)
+                        .font(.caption).negrita().lineLimit(1)
                     Text(imgEsHorizontal(clave) ? "16:9" : "9:16")
                         .font(.caption2).foregroundStyle(.gray)
                 }
@@ -888,7 +895,7 @@ struct RealizadorView: View {
             .overlay(alignment: .topTrailing) {
                 Button { m.rotarImagenManual(nombre: clave) } label: {
                     Image(systemName: "rotate.right.fill")
-                        .font(.subheadline).bold()
+                        .font(.subheadline).negrita()
                         .padding(9)
                         .background(.black.opacity(0.6))
                         .foregroundStyle(.white)
@@ -915,7 +922,7 @@ struct RealizadorView: View {
                       accion: @escaping () -> Void) -> some View {
         Button(action: accion) {
             Label(texto, systemImage: icono)
-                .font(.subheadline).bold()
+                .font(.subheadline).negrita()
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(activo ? doradoViper : Color.white.opacity(0.08))
                 .foregroundStyle(activo ? Color.black : Color.white)
@@ -924,7 +931,7 @@ struct RealizadorView: View {
     }
 
     private func grupo(_ titulo: String) -> some View {
-        Text(titulo).font(.caption2).bold().tracking(1.5).foregroundStyle(.gray)
+        Text(titulo).font(.caption2).negrita().tracking(1.5).foregroundStyle(.gray)
     }
 
     @ViewBuilder private var consola: some View {
@@ -990,7 +997,7 @@ struct RealizadorView: View {
                         .tint(doradoViper).frame(maxWidth: 420)
                     Text("después").font(.caption).foregroundStyle(.gray)
                     Text("\(Int(m.ajusteBeatMs)) ms")
-                        .font(.subheadline).bold().foregroundStyle(.white)
+                        .font(.subheadline).negrita().foregroundStyle(.white)
                         .frame(width: 76, alignment: .leading)
                     chip("0", icono: "arrow.counterclockwise", activo: false) {
                         m.ajusteBeatMs = 0
@@ -1012,7 +1019,7 @@ struct RealizadorView: View {
                             }
                         }
                         Text(m.grabando ? "Parar" : "Grabar sesión")
-                            .font(.headline).bold()
+                            .font(.headline).negrita()
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
                     .background(m.grabando ? Color.red : Color.white.opacity(0.10))
@@ -1734,7 +1741,7 @@ struct CamaraView: View {
                 HStack(spacing: 8) {
                     Circle().fill(m.clientes > 0 ? Color.red : Color.gray)
                         .frame(width: 10, height: 10)
-                    Text(estado).font(.subheadline).bold()
+                    Text(estado).font(.subheadline).negrita()
                 }
                 .padding(.horizontal, 14).padding(.vertical, 9)
                 .background(.black.opacity(0.6)).foregroundStyle(.white)
@@ -1773,7 +1780,7 @@ struct CamaraView: View {
                               accion: @escaping () -> Void) -> some View {
         Button(action: accion) {
             Label(texto, systemImage: icono)
-                .font(.subheadline).bold()
+                .font(.subheadline).negrita()
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .background(activo ? doradoViper : Color.black.opacity(0.6))
                 .foregroundStyle(activo ? Color.black : Color.white)
