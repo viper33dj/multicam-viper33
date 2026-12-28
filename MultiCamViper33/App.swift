@@ -197,8 +197,7 @@ struct RealizadorView: View {
                              ? "Buscando cámaras en tu wifi…"
                              : "Cámara encontrada, conectando…")
                             .foregroundStyle(.gray)
-                        Text("Abre la app en los iPhones, elige «Soy una cámara»
-y ten todos en el mismo wifi.")
+                        Text("Abre la app en los iPhones, elige «Soy una cámara» y ten todos en el mismo wifi.")
                             .multilineTextAlignment(.center).foregroundStyle(.gray)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
