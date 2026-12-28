@@ -22,5 +22,6 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: es.viper33.multicam
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
