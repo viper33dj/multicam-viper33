@@ -66,9 +66,9 @@ struct ContentView: View {
                         Image(uiImage: logo).resizable().scaledToFit()
                             .frame(maxWidth: 340)
                     }
-                    Text("MULTICAM")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                        .trackingViper(8).foregroundStyle(.white)
+                    Text("VIPER33 LIVE")
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                        .trackingViper(4).foregroundStyle(.white)
                     Text("Estudio de grabación de Jose")
                         .font(.subheadline).foregroundStyle(.gray)
                     Spacer().frame(height: 8)
@@ -643,11 +643,11 @@ final class RealizadorModelo: ObservableObject {
                                          width: ancho, height: alto))
                     c.restoreGState()
                 }
-                let texto = "MULTICAM" as NSString
+                let texto = "VIPER33 LIVE" as NSString
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 44 * S, weight: .bold),
+                    .font: UIFont.systemFont(ofSize: 40 * S, weight: .bold),
                     .foregroundColor: dorado.withAlphaComponent(alfaLogo),
-                    .kern: 12]
+                    .kern: 8]
                 let ts = texto.size(withAttributes: attrs)
                 texto.draw(at: CGPoint(x: (W - ts.width) / 2, y: H / 2 + 240 * S),
                            withAttributes: attrs)
@@ -1000,9 +1000,9 @@ struct RealizadorView: View {
             if let logo = cargarLogoViper() {
                 Image(uiImage: logo).resizable().scaledToFit().frame(height: 34)
             }
-            Text("MULTICAM")
-                .font(.system(size: 17, weight: .bold, design: .rounded))
-                .trackingViper(3).foregroundStyle(.white)
+            Text("VIPER33 LIVE")
+                .font(.system(size: 16, weight: .bold, design: .rounded))
+                .trackingViper(2).foregroundStyle(.white)
             Spacer()
             if m.bpm > 0 {
                 Label("\(m.bpm) BPM", systemImage: "metronome.fill")
@@ -1676,16 +1676,22 @@ final class Grabador {
     }
 }
 extension Grabador {
-    static let nombreAlbum = "MultiCam Viper33"
+    static let nombreAlbum = "Viper33 Live"
+    static let nombreAlbumAnterior = "MultiCam Viper33"
 
-    static func buscarAlbum() -> PHAssetCollection? {
+    static func buscarAlbum(_ nombre: String = nombreAlbum) -> PHAssetCollection? {
         let opciones = PHFetchOptions()
-        opciones.predicate = NSPredicate(format: "title = %@", nombreAlbum)
+        opciones.predicate = NSPredicate(format: "title = %@", nombre)
         return PHAssetCollection.fetchAssetCollections(
             with: .album, subtype: .any, options: opciones).firstObject
     }
 
-    // Guarda en la fototeca y ademas en el album propio «MultiCam Viper33»,
+    // Albumes a mostrar: el nuevo y, si existe, el anterior (no se pierde nada)
+    static func albumesGrabaciones() -> [PHAssetCollection] {
+        [buscarAlbum(), buscarAlbum(nombreAlbumAnterior)].compactMap { $0 }
+    }
+
+    // Guarda en la fototeca y ademas en el album propio «Viper33 Live»,
     // creandolo la primera vez. Si el album falla, guarda sin album.
     static func guardarEnAlbum(url: URL, fin: @escaping (Bool) -> Void) {
         func guardar(album: PHAssetCollection?) {
@@ -1732,21 +1738,31 @@ final class GrabacionesModelo: ObservableObject {
                     self.mensaje = "Sin permiso de Fotos: activalo en Ajustes para ver las grabaciones."
                     return
                 }
-                guard let album = Grabador.buscarAlbum() else {
-                    self.mensaje = "Aun no hay grabaciones en el album «MultiCam Viper33»."
+                let albumes = Grabador.albumesGrabaciones()
+                guard !albumes.isEmpty else {
+                    self.mensaje = "Aun no hay grabaciones en el album «Viper33 Live»."
                     return
                 }
                 let opciones = PHFetchOptions()
                 opciones.sortDescriptors = [NSSortDescriptor(
                     key: "creationDate", ascending: false)]
-                let resultado = PHAsset.fetchAssets(in: album, options: opciones)
                 var lista: [PHAsset] = []
-                resultado.enumerateObjects { activo, _, _ in
-                    if activo.mediaType == .video { lista.append(activo) }
+                var vistos = Set<String>()
+                for album in albumes {
+                    PHAsset.fetchAssets(in: album, options: opciones)
+                        .enumerateObjects { activo, _, _ in
+                            if activo.mediaType == .video,
+                               vistos.insert(activo.localIdentifier).inserted {
+                                lista.append(activo)
+                            }
+                        }
+                }
+                lista.sort {
+                    ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast)
                 }
                 self.activos = lista
                 self.mensaje = lista.isEmpty
-                    ? "Aun no hay grabaciones en el album «MultiCam Viper33»." : nil
+                    ? "Aun no hay grabaciones en el album «Viper33 Live»." : nil
                 for activo in lista { self.miniatura(activo) }
             }
         }
