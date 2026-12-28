@@ -121,26 +121,6 @@ final class RealizadorModelo: ObservableObject {
 
     func arrancar() {
         UIApplication.shared.isIdleTimerDisabled = true
-        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
-        if UIDevice.current.orientation.isValidInterfaceOrientation {
-            orientacionFisica = UIDevice.current.orientation
-        }
-        observadorOrientacion = NotificationCenter.default.addObserver(
-            forName: UIDevice.orientationDidChangeNotification,
-            object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
-            let o = UIDevice.current.orientation
-            guard o.isValidInterfaceOrientation, o != self.orientacionFisica
-            else { return }
-            self.orientacionFisica = o
-            self.colaCamara.async {
-                self.sesion.beginConfiguration()
-                if let salida = self.sesion.outputs.first as? AVCaptureVideoDataOutput {
-                    self.ajustarConexion(salida)
-                }
-                self.sesion.commitConfiguration()
-            }
-        }
         monitor.alRecibirAudio = { [weak self] buffer in
             self?.grabador.anadirAudio(buffer)
         }
@@ -1245,6 +1225,26 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     func arrancar() {
         UIApplication.shared.isIdleTimerDisabled = true
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        if UIDevice.current.orientation.isValidInterfaceOrientation {
+            orientacionFisica = UIDevice.current.orientation
+        }
+        observadorOrientacion = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            let o = UIDevice.current.orientation
+            guard o.isValidInterfaceOrientation, o != self.orientacionFisica
+            else { return }
+            self.orientacionFisica = o
+            self.colaCamara.async {
+                self.sesion.beginConfiguration()
+                if let salida = self.sesion.outputs.first as? AVCaptureVideoDataOutput {
+                    self.ajustarConexion(salida)
+                }
+                self.sesion.commitConfiguration()
+            }
+        }
         AVCaptureDevice.requestAccess(for: .video) { ok in
             guard ok else { return }
             self.colaCamara.async {
