@@ -96,6 +96,8 @@ final class RealizadorModelo: ObservableObject {
     @Published var empujeActivo = false
     @Published var zoomNivel: Double = 1.0
     @Published var tituloTema = ""
+    @Published var rotaciones: [String: Int] = [:]
+    private let candadoRotaciones = NSLock()
 
     private let grabador = Grabador()
     private let monitor = MonitorAudio()
@@ -119,6 +121,26 @@ final class RealizadorModelo: ObservableObject {
 
     func arrancar() {
         UIApplication.shared.isIdleTimerDisabled = true
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        if UIDevice.current.orientation.isValidInterfaceOrientation {
+            orientacionFisica = UIDevice.current.orientation
+        }
+        observadorOrientacion = NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            let o = UIDevice.current.orientation
+            guard o.isValidInterfaceOrientation, o != self.orientacionFisica
+            else { return }
+            self.orientacionFisica = o
+            self.colaCamara.async {
+                self.sesion.beginConfiguration()
+                if let salida = self.sesion.outputs.first as? AVCaptureVideoDataOutput {
+                    self.ajustarConexion(salida)
+                }
+                self.sesion.commitConfiguration()
+            }
+        }
         monitor.alRecibirAudio = { [weak self] buffer in
             self?.grabador.anadirAudio(buffer)
         }
@@ -237,6 +259,32 @@ final class RealizadorModelo: ObservableObject {
         }
     }
 
+    // Giro manual de la imagen recibida, por si una cámara llega volteada
+    func rotarImagenManual(nombre: String) {
+        candadoRotaciones.lock()
+        rotaciones[nombre] = ((rotaciones[nombre] ?? 0) + 90) % 360
+        candadoRotaciones.unlock()
+    }
+
+    private func rotacionManual(nombre: String) -> Int {
+        candadoRotaciones.lock()
+        defer { candadoRotaciones.unlock() }
+        return rotaciones[nombre] ?? 0
+    }
+
+    private func imagenRotada(_ img: UIImage, grados: Int) -> UIImage {
+        guard grados != 0, let cg = img.cgImage else { return img }
+        let ci = CIImage(cgImage: cg)
+        let rad = CGFloat(grados) * .pi / 180
+        let transformada = ci.transformed(by: CGAffineTransform(rotationAngle: -rad))
+        let extent = transformada.extent
+        let movida = transformada.transformed(
+            by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+        guard let salida = contextoCI.createCGImage(movida, from: movida.extent)
+        else { return img }
+        return UIImage(cgImage: salida)
+    }
+
     func girar(nombre: String) {
         conexiones[nombre]?.send(content: Data([0x47]), completion: .contentProcessed { _ in })
     }
@@ -296,7 +344,9 @@ final class RealizadorModelo: ObservableObject {
             let longitud = cabecera.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
             guard longitud > 0, longitud < 5_000_000 else { con.cancel(); return }
             self.leerExacto(con: con, faltan: Int(longitud), acumulado: Data()) { jpeg in
-                guard let jpeg, let img = UIImage(data: jpeg) else { con.cancel(); return }
+                guard let jpeg, let cruda = UIImage(data: jpeg) else { con.cancel(); return }
+                let img = self.imagenRotada(cruda,
+                                            grados: self.rotacionManual(nombre: nombre))
                 DispatchQueue.main.async {
                     self.imagenes[nombre] = img
                     self.contadores[nombre, default: 0] += 1
@@ -772,6 +822,17 @@ struct RealizadorView: View {
                 .background(.black.opacity(0.6)).foregroundStyle(.white)
                 .cornerRadius(7).padding(8)
             }
+            .overlay(alignment: .topTrailing) {
+                Button { m.rotarImagenManual(nombre: clave) } label: {
+                    Image(systemName: "rotate.right.fill")
+                        .font(.subheadline).bold()
+                        .padding(9)
+                        .background(.black.opacity(0.6))
+                        .foregroundStyle(.white)
+                        .clipShape(Circle())
+                }
+                .padding(8)
+            }
             .clipShape(RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14)
                 .stroke(enPrograma ? Color.red : Color.white.opacity(0.22),
@@ -1179,6 +1240,8 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private let contextoCI = CIContext(options: [.useSoftwareRenderer: false])
     private var ultimoEnvio = Date.distantPast
     private var codificando = false
+    private var orientacionFisica: UIDeviceOrientation = .portrait
+    private var observadorOrientacion: NSObjectProtocol?
 
     func arrancar() {
         UIApplication.shared.isIdleTimerDisabled = true
@@ -1194,6 +1257,10 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func parar() {
+        if let observadorOrientacion {
+            NotificationCenter.default.removeObserver(observadorOrientacion)
+        }
+        observadorOrientacion = nil
         escucha?.cancel(); escucha = nil
         conexiones.values.forEach { $0.cancel() }
         conexiones.removeAll()
@@ -1268,11 +1335,23 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         sesion.commitConfiguration()
     }
 
+    // Ángulo para que la imagen salga derecha según cómo se sostiene el iPhone,
+    // sea cámara delantera o trasera. El formato 9:16 / 16:9 se consigue
+    // recortando al enviar si la posición física no coincide con el formato.
+    private var anguloDerecho: CGFloat {
+        switch orientacionFisica {
+        case .portrait: return 90
+        case .portraitUpsideDown: return 270
+        case .landscapeLeft: return 0
+        case .landscapeRight: return 180
+        default: return 90
+        }
+    }
+
     private func ajustarConexion(_ salida: AVCaptureVideoDataOutput) {
         guard let con = salida.connection(with: .video) else { return }
-        let angulo: CGFloat = horizontal ? 0 : 90
-        if con.isVideoRotationAngleSupported(angulo) {
-            con.videoRotationAngle = angulo
+        if con.isVideoRotationAngleSupported(anguloDerecho) {
+            con.videoRotationAngle = anguloDerecho
         }
         if con.isVideoMirroringSupported { con.isVideoMirrored = frontal }
     }
@@ -1323,7 +1402,21 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         guard hayClientes else { return }
         ultimoEnvio = ahora
         codificando = true
-        let imagen = CIImage(cvPixelBuffer: pixel)
+        var imagen = CIImage(cvPixelBuffer: pixel)
+        let ext = imagen.extent
+        if horizontal, ext.width < ext.height {
+            // Teléfono vertical pero formato horizontal: recorte 16:9 centrado
+            let alto = ext.width * 9 / 16
+            imagen = imagen.cropped(to: CGRect(x: ext.minX,
+                                               y: ext.midY - alto / 2,
+                                               width: ext.width, height: alto))
+        } else if !horizontal, ext.width > ext.height {
+            // Teléfono horizontal pero formato vertical: recorte 9:16 centrado
+            let ancho = ext.height * 9 / 16
+            imagen = imagen.cropped(to: CGRect(x: ext.midX - ancho / 2,
+                                               y: ext.minY,
+                                               width: ancho, height: ext.height))
+        }
         let jpeg = contextoCI.jpegRepresentation(
             of: imagen,
             colorSpace: CGColorSpaceCreateDeviceRGB(),
@@ -1364,7 +1457,17 @@ struct VistaPrevia: UIViewRepresentable {
         else { return }
         capa.frame = v.bounds
         if let con = capa.connection {
-            let angulo: CGFloat = horizontal ? 0 : 90
+            let orientacion = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first?.interfaceOrientation ?? .portrait
+            let angulo: CGFloat
+            switch orientacion {
+            case .portrait: angulo = 90
+            case .portraitUpsideDown: angulo = 270
+            case .landscapeLeft: angulo = 180
+            case .landscapeRight: angulo = 0
+            default: angulo = 90
+            }
             if con.isVideoRotationAngleSupported(angulo) {
                 con.videoRotationAngle = angulo
             }
