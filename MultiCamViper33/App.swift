@@ -339,8 +339,13 @@ final class RealizadorModelo: ObservableObject {
     func cambiarPrograma(_ clave: String) {
         guard clave != programa else { return }
         if let actual = programa, imagenes[actual] != nil, transicionTipo != "Corte" {
-            let dur: Double = transicionTipo == "Stinger" ? 0.7
-                : (transicionTipo == "Glitch" ? 0.35 : 0.45)
+            let dur: Double
+            switch transicionTipo {
+            case "Stinger", "Giro 3D", "Pixel": dur = 0.7
+            case "Glitch": dur = 0.35
+            case "RGB", "Destello", "Círculo", "Estela": dur = 0.55
+            default: dur = 0.45
+            }
             transicion = Transicion(desde: actual, tipo: transicionTipo,
                                     inicio: Date(), duracion: dur)
         }
@@ -438,6 +443,38 @@ final class RealizadorModelo: ObservableObject {
         let cg = contextoCI.createCGImage(salida, from: salida.extent) ?? img.cgImage
         if let cg { cacheFiltro[clave] = (n, filtro, cg) }
         return cg
+    }
+
+    // Efectos de transición con CoreImage. Se aplican solo durante el
+    // cambio de cámara (0,35-0,7 s) sobre la imagen ya filtrada.
+    private func imagenPixelada(_ cg: CGImage, escala: CGFloat) -> CGImage {
+        guard escala > 1.5 else { return cg }
+        let ci = CIImage(cgImage: cg)
+        let salida = ci.applyingFilter("CIPixellate", parameters: [
+            kCIInputScaleKey: escala,
+            kCIInputCenterKey: CIVector(x: ci.extent.midX, y: ci.extent.midY)])
+            .cropped(to: ci.extent)
+        return contextoCI.createCGImage(salida, from: ci.extent) ?? cg
+    }
+
+    private func imagenCanal(_ cg: CGImage, rojo: Bool) -> CGImage {
+        let ci = CIImage(cgImage: cg)
+        let cero = CIVector(x: 0, y: 0, z: 0, w: 0)
+        let salida = ci.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": rojo ? CIVector(x: 1, y: 0, z: 0, w: 0) : cero,
+            "inputGVector": rojo ? cero : CIVector(x: 0, y: 1, z: 0, w: 0),
+            "inputBVector": rojo ? cero : CIVector(x: 0, y: 0, z: 1, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
+        return contextoCI.createCGImage(salida, from: ci.extent) ?? cg
+    }
+
+    private func imagenConEstela(_ cg: CGImage, radio: CGFloat) -> CGImage {
+        guard radio > 1 else { return cg }
+        let ci = CIImage(cgImage: cg)
+        let salida = ci.applyingFilter("CIMotionBlur", parameters: [
+            kCIInputRadiusKey: radio, kCIInputAngleKey: 0])
+            .cropped(to: ci.extent)
+        return contextoCI.createCGImage(salida, from: ci.extent) ?? cg
     }
 
     private func componer() {
@@ -559,29 +596,27 @@ final class RealizadorModelo: ObservableObject {
 
             func dibujar(_ cg: CGImage, en rect: CGRect, zoom: CGFloat = 1,
                           alfa: CGFloat = 1, ajusteCompleto: Bool = false,
-                          espejo: Bool = false) {
+                          espejo: Bool = false,
+                          desplazamientoX: CGFloat = 0,
+                          escalaX: CGFloat = 1, escalaY: CGFloat = 1,
+                          inclinacion: CGFloat = 0,
+                          mezcla: CGBlendMode = .normal) {
                 c.saveGState()
                 c.clip(to: rect)
                 c.setAlpha(alfa)
+                c.setBlendMode(mezcla)
                 let iw = CGFloat(cg.width), ih = CGFloat(cg.height)
                 let escala = (ajusteCompleto
                     ? min(rect.width / iw, rect.height / ih)
                     : max(rect.width / iw, rect.height / ih)) * zoom
                 let dw = iw * escala, dh = ih * escala
-                let destino = CGRect(x: rect.midX - dw / 2, y: rect.midY - dh / 2,
-                                     width: dw, height: dh)
+                // Transformación alrededor del centro (giro 3D, RGB, estela)
+                c.translateBy(x: rect.midX + desplazamientoX, y: rect.midY)
+                c.concatenate(CGAffineTransform(a: escalaX, b: inclinacion,
+                                                c: 0, d: escalaY, tx: 0, ty: 0))
                 // CGImage en contexto UIKit: voltear Y (y X si espejo)
-                if espejo {
-                    c.translateBy(x: destino.maxX, y: destino.maxY)
-                    c.scaleBy(x: -1, y: -1)
-                    c.draw(cg, in: CGRect(x: 0, y: 0,
-                                          width: destino.width, height: destino.height))
-                } else {
-                    c.translateBy(x: 0, y: destino.maxY)
-                    c.scaleBy(x: 1, y: -1)
-                    c.draw(cg, in: CGRect(x: destino.minX, y: 0,
-                                          width: destino.width, height: destino.height))
-                }
+                c.scaleBy(x: espejo ? -1 : 1, y: -1)
+                c.draw(cg, in: CGRect(x: -dw / 2, y: -dh / 2, width: dw, height: dh))
                 c.restoreGState()
             }
             // Imagen entera sin cortar: fondo ambiente oscurecido + primer plano ajustado
@@ -655,6 +690,81 @@ final class RealizadorModelo: ObservableObject {
                     c.fill(CGRect(x: 0, y: H * 0.3, width: W, height: 90))
                     UIColor.cyan.withAlphaComponent(0.16 * (1 - p)).setFill()
                     c.fill(CGRect(x: 0, y: H * 0.62, width: W, height: 70))
+                case "Giro 3D":
+                    // La imagen gira sobre su eje vertical: se estrecha
+                    // hasta casi una línea dorada y se abre ya con la
+                    // cámara nueva, con leve inclinación tipo perspectiva.
+                    let giro = abs(cos(p * .pi))
+                    let estrechez = max(0.03, giro)
+                    let inclina = 0.10 * sin(p * .pi)
+                    dibujar(p < 0.5 ? desde : cgDestino, en: completo, zoom: zoom,
+                            espejo: p < 0.5 ? espejoDesde : espejoPrograma,
+                            escalaX: estrechez,
+                            escalaY: 1 - 0.06 * sin(p * .pi),
+                            inclinacion: p < 0.5 ? inclina : -inclina)
+                    if estrechez < 0.35 {
+                        dorado.withAlphaComponent(0.9 * (1 - estrechez / 0.35)).setFill()
+                        c.fill(CGRect(x: W / 2 - 3, y: 0, width: 6, height: H))
+                    }
+                case "Pixel":
+                    // Mosaico que crece, cambia de cámara y se disuelve.
+                    let bloque = 4 + 68 * sin(p * .pi)
+                    dibujar(imagenPixelada(desde, escala: bloque), en: completo,
+                            zoom: zoom, espejo: espejoDesde)
+                    dibujar(imagenPixelada(cgDestino, escala: bloque), en: completo,
+                            zoom: zoom, alfa: p, espejo: espejoPrograma)
+                case "RGB":
+                    // Aberración cromática: canales rojo y cian separados
+                    // que convergen hasta encajar en la imagen nueva.
+                    dibujar(desde, en: completo, zoom: zoom,
+                            alfa: 1 - p, espejo: espejoDesde)
+                    dibujar(cgDestino, en: completo, zoom: zoom,
+                            alfa: p, espejo: espejoPrograma)
+                    let separa = 46 * (1 - p) * (1 - p)
+                    if separa > 1 {
+                        dibujar(imagenCanal(cgDestino, rojo: true), en: completo,
+                                zoom: zoom, alfa: 0.75 * (1 - p),
+                                espejo: espejoPrograma,
+                                desplazamientoX: -separa, mezcla: .screen)
+                        dibujar(imagenCanal(cgDestino, rojo: false), en: completo,
+                                zoom: zoom, alfa: 0.75 * (1 - p),
+                                espejo: espejoPrograma,
+                                desplazamientoX: separa, mezcla: .screen)
+                    }
+                case "Destello":
+                    // Strobe dorado: tres destellos que se apagan sobre
+                    // la cámara nueva, con banda de luz que cruza.
+                    dibujar(cgDestino, en: completo, zoom: zoom, espejo: espejoPrograma)
+                    let pulso = max(0, sin(p * .pi * 6))
+                    dorado.withAlphaComponent(0.72 * pulso * (1 - p)).setFill()
+                    c.fill(completo)
+                    UIColor.white.withAlphaComponent(0.35 * sin(p * .pi) * (1 - p)).setFill()
+                    c.fill(CGRect(x: -W * 0.3 + p * W * 1.6, y: 0,
+                                  width: W * 0.28, height: H))
+                case "Círculo":
+                    // Iris circular con aro dorado que abre la cámara nueva.
+                    dibujar(desde, en: completo, zoom: zoom, espejo: espejoDesde)
+                    let radio = p * sqrt(W * W + H * H) / 2
+                    c.saveGState()
+                    c.addEllipse(in: CGRect(x: W / 2 - radio, y: H / 2 - radio,
+                                            width: radio * 2, height: radio * 2))
+                    c.clip()
+                    dibujar(cgDestino, en: completo, zoom: zoom, espejo: espejoPrograma)
+                    c.restoreGState()
+                    dorado.setStroke()
+                    c.setLineWidth(7)
+                    c.strokeEllipse(in: CGRect(x: W / 2 - radio, y: H / 2 - radio,
+                                               width: radio * 2, height: radio * 2))
+                case "Estela":
+                    // Desenfoque de movimiento horizontal: la cámara vieja
+                    // sale arrastrada y la nueva entra frenando.
+                    let radio = 42 * sin(p * .pi)
+                    dibujar(imagenConEstela(desde, radio: radio), en: completo,
+                            zoom: zoom, alfa: 1 - p, espejo: espejoDesde,
+                            desplazamientoX: -90 * p)
+                    dibujar(imagenConEstela(cgDestino, radio: radio), en: completo,
+                            zoom: zoom, alfa: p, espejo: espejoPrograma,
+                            desplazamientoX: 90 * (1 - p))
                 case "Stinger":
                     dibujar(p < 0.5 ? desde : cgDestino, en: completo, zoom: zoom,
                             espejo: p < 0.5 ? espejoDesde : espejoPrograma)
@@ -1044,6 +1154,12 @@ struct RealizadorView: View {
                     chip("Flash", icono: "bolt.fill", activo: m.transicionTipo == "Flash") { m.transicionTipo = "Flash" }
                     chip("Glitch", icono: "waveform.path", activo: m.transicionTipo == "Glitch") { m.transicionTipo = "Glitch" }
                     chip("Stinger", icono: "sparkles", activo: m.transicionTipo == "Stinger") { m.transicionTipo = "Stinger" }
+                    chip("Giro 3D", icono: "cube.transparent", activo: m.transicionTipo == "Giro 3D") { m.transicionTipo = "Giro 3D" }
+                    chip("Pixel", icono: "square.grid.3x3.fill", activo: m.transicionTipo == "Pixel") { m.transicionTipo = "Pixel" }
+                    chip("RGB", icono: "camera.filters", activo: m.transicionTipo == "RGB") { m.transicionTipo = "RGB" }
+                    chip("Destello", icono: "sun.max.fill", activo: m.transicionTipo == "Destello") { m.transicionTipo = "Destello" }
+                    chip("Círculo", icono: "record.circle", activo: m.transicionTipo == "Círculo") { m.transicionTipo = "Círculo" }
+                    chip("Estela", icono: "wind", activo: m.transicionTipo == "Estela") { m.transicionTipo = "Estela" }
                 }
             }
             ScrollView(.horizontal, showsIndicators: false) {
