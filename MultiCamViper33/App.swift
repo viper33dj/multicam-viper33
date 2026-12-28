@@ -1727,15 +1727,13 @@ struct RealizadorView: View {
                     let lienzoH = m.programaImagen?.size.height ?? 1280
                     let nCeldas = m.layout == "Partida"
                         ? max(1, min(3, m.imagenes.count)) : 1
-                    var celdaW = lienzoW, celdaH = lienzoH
-                    if m.layout == "Partida" {
-                        if !m.partidaVertical { celdaW = lienzoW / CGFloat(nCeldas) }
-                        else { celdaH = lienzoH / CGFloat(nCeldas) }
-                    } else if m.layout == "Rejilla" {
-                        celdaW = lienzoW / 2; celdaH = lienzoH / 2
-                    } else if m.layout == "Foco" {
-                        celdaW = lienzoW * 0.72
-                    }
+                    let celdaW: CGFloat = m.layout == "Partida" && !m.partidaVertical
+                        ? lienzoW / CGFloat(nCeldas)
+                        : (m.layout == "Rejilla" ? lienzoW / 2
+                           : (m.layout == "Foco" ? lienzoW * 0.72 : lienzoW))
+                    let celdaH: CGFloat = m.layout == "Partida" && m.partidaVertical
+                        ? lienzoH / CGFloat(nCeldas)
+                        : (m.layout == "Rejilla" ? lienzoH / 2 : lienzoH)
                     let baseSticker = 0.38 * min(celdaW, celdaH)
                     ZStack {
                         ForEach(m.stickersPuestos) { sp in
