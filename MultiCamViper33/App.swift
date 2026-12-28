@@ -140,6 +140,42 @@ final class RealizadorModelo: ObservableObject {
     @Published var rotaciones: [String: Int] = [:]
     @Published var espejos: [String: Bool] = [:]
     @Published var ondaRekordbox = true
+    // Sticker puesto sobre el programa (posicion normalizada 0-1)
+    @Published var stickerIndice: Int? = nil
+    @Published var stickerX: Double = 0.5
+    @Published var stickerY: Double = 0.42
+    @Published var stickerEscala: Double = 1.0
+    private var cacheStickers: [Int: UIImage] = [:]
+
+    func imagenSticker(_ indice: Int) -> UIImage? {
+        if let img = cacheStickers[indice] { return img }
+        let nombre = String(format: "sticker-%02d", indice)
+        var img = UIImage(named: nombre)
+        if img == nil, let url = Bundle.main.url(forResource: nombre,
+                withExtension: "png", subdirectory: "Stickers") {
+            img = UIImage(contentsOfFile: url.path)
+        }
+        if img == nil, let url = Bundle.main.url(forResource: nombre,
+                withExtension: "png") {
+            img = UIImage(contentsOfFile: url.path)
+        }
+        if let img { cacheStickers[indice] = img }
+        return img
+    }
+
+    func ponerSticker(_ indice: Int) {
+        if stickerIndice == indice { stickerIndice = nil; return }
+        stickerIndice = indice
+        stickerX = 0.5; stickerY = 0.42; stickerEscala = 1.0
+    }
+    func quitarSticker() { stickerIndice = nil }
+    func moverStickerA(x: Double, y: Double) {
+        stickerX = min(0.95, max(0.05, x))
+        stickerY = min(0.95, max(0.05, y))
+    }
+    func escalarSticker(_ factor: Double) {
+        stickerEscala = min(2.6, max(0.35, stickerEscala * factor))
+    }
     private var historialOnda: [MuestraOnda] = []
     private var ultimaMuestraOnda = Date.distantPast
     private let candadoRotaciones = NSLock()
@@ -342,6 +378,8 @@ final class RealizadorModelo: ObservableObject {
             let dur: Double
             switch transicionTipo {
             case "Stinger", "Giro 3D", "Pixel": dur = 0.7
+            case "Explosión": dur = 0.8
+            case "Vinilo": dur = 0.95
             case "Glitch": dur = 0.35
             case "RGB", "Destello", "Círculo", "Estela": dur = 0.55
             default: dur = 0.45
@@ -493,7 +531,10 @@ final class RealizadorModelo: ObservableObject {
             beatAncla: beatAncla, beatPeriodo: beatPeriodo,
             beatValidoHasta: beatValidoHasta, introInicio: introInicio,
             rotuloDesde: rotuloDesde, grabando: grabando, espejos: espejos,
-            historialOnda: historialOnda, ondaRekordbox: ondaRekordbox)
+            historialOnda: historialOnda, ondaRekordbox: ondaRekordbox,
+            sticker: stickerIndice.flatMap { imagenSticker($0) },
+            stickerX: stickerX, stickerY: stickerY,
+            stickerEscala: stickerEscala)
         colaComponer.async { [weak self] in
             guard let self else { return }
             let resultado = self.dibujarPrograma(estado)
@@ -522,7 +563,8 @@ final class RealizadorModelo: ObservableObject {
         beatPeriodo: Double, beatValidoHasta: Date,
         introInicio: Date?, rotuloDesde: Date, grabando: Bool,
         espejos: [String: Bool], historialOnda: [MuestraOnda],
-        ondaRekordbox: Bool)
+        ondaRekordbox: Bool, sticker: UIImage?, stickerX: Double,
+        stickerY: Double, stickerEscala: Double)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
         // Lienzo: en Partida lo manda el selector; grabando, el formato fijado al empezar
@@ -765,6 +807,107 @@ final class RealizadorModelo: ObservableObject {
                     dibujar(imagenConEstela(cgDestino, radio: radio), en: completo,
                             zoom: zoom, alfa: p, espejo: espejoPrograma,
                             desplazamientoX: 90 * (1 - p))
+                case "Explosión":
+                    // Explosion dorada: destello central y particulas que
+                    // salen disparadas; el plano cambia bajo el destello.
+                    dibujar(p < 0.35 ? desde : cgDestino, en: completo,
+                            zoom: zoom * (1 + 0.10 * sin(p * .pi)),
+                            espejo: p < 0.35 ? espejoDesde : espejoPrograma)
+                    let cx = W / 2, cy = H / 2
+                    let alcance = max(W, H) * 0.78
+                    let avance = 1 - pow(1 - p, 2)
+                    if p < 0.45 {
+                        let rFlash = alcance * 0.42 * (p / 0.45)
+                        UIColor.white.withAlphaComponent(0.75 * (1 - p / 0.45)).setFill()
+                        c.fillEllipse(in: CGRect(x: cx - rFlash, y: cy - rFlash,
+                                                 width: rFlash * 2, height: rFlash * 2))
+                        dorado.withAlphaComponent(0.55 * (1 - p / 0.45)).setFill()
+                        c.fillEllipse(in: CGRect(x: cx - rFlash * 1.5, y: cy - rFlash * 1.5,
+                                                 width: rFlash * 3, height: rFlash * 3))
+                    }
+                    for i in 0..<110 {
+                        // Pseudoaleatorio determinista por particula
+                        let semilla = Double(i) * 12.9898
+                        let r1 = abs(sin(semilla) * 43758.5453).truncatingRemainder(dividingBy: 1)
+                        let r2 = abs(sin(semilla * 1.7) * 12543.21).truncatingRemainder(dividingBy: 1)
+                        let r3 = abs(sin(semilla * 2.3) * 9876.54).truncatingRemainder(dividingBy: 1)
+                        let angulo = CGFloat(r1) * 2 * .pi
+                        let velocidad = 0.45 + CGFloat(r2) * 0.75
+                        let dist = alcance * velocidad * avance
+                        let px = cx + cos(angulo) * dist
+                        let py = cy + sin(angulo) * dist + alcance * 0.16 * p * p
+                        let tam = (3 + CGFloat(r3) * 11) * S * (1 - p * 0.55)
+                        let alfa = max(0, 1 - p) * 0.95
+                        let color = i % 5 == 0 ? UIColor.white
+                            : (i % 3 == 0 ? UIColor.orange : dorado)
+                        color.withAlphaComponent(alfa).setFill()
+                        c.fillEllipse(in: CGRect(x: px - tam / 2, y: py - tam / 2,
+                                                 width: tam, height: tam))
+                        // Estela de la particula hacia el centro
+                        color.withAlphaComponent(alfa * 0.45).setStroke()
+                        c.setLineWidth(max(1.5, tam * 0.32))
+                        c.move(to: CGPoint(x: px, y: py))
+                        c.addLine(to: CGPoint(x: px - cos(angulo) * tam * 3.2,
+                                              y: py - sin(angulo) * tam * 3.2))
+                        c.strokePath()
+                    }
+                case "Vinilo":
+                    // Un vinilo VIPER33 entra rodando, tapa la pantalla,
+                    // cambia el plano debajo y sale rodando.
+                    dibujar(p < 0.5 ? desde : cgDestino, en: completo, zoom: zoom,
+                            espejo: p < 0.5 ? espejoDesde : espejoPrograma)
+                    let diametro = sqrt(W * W + H * H) * 1.04
+                    let radio = diametro / 2
+                    let centroX = -radio + p * (W + diametro)
+                    let centroY = H / 2
+                    c.saveGState()
+                    c.translateBy(x: centroX, y: centroY)
+                    c.rotate(by: centroX / radio)
+                    UIColor(red: 0.03, green: 0.03, blue: 0.04, alpha: 1).setFill()
+                    c.fillEllipse(in: CGRect(x: -radio, y: -radio,
+                                             width: diametro, height: diametro))
+                    // Surcos del vinilo
+                    for k in 0..<9 {
+                        let rr = radio * (0.42 + CGFloat(k) * 0.064)
+                        UIColor.white.withAlphaComponent(k % 2 == 0 ? 0.10 : 0.05).setStroke()
+                        c.setLineWidth(2.2 * S)
+                        c.strokeEllipse(in: CGRect(x: -rr, y: -rr,
+                                                   width: rr * 2, height: rr * 2))
+                    }
+                    dorado.withAlphaComponent(0.85).setStroke()
+                    c.setLineWidth(5 * S)
+                    c.strokeEllipse(in: CGRect(x: -radio + 4, y: -radio + 4,
+                                               width: diametro - 8, height: diametro - 8))
+                    // Brillo que marca el giro
+                    UIColor.white.withAlphaComponent(0.20).setFill()
+                    c.fillEllipse(in: CGRect(x: radio * 0.55, y: -radio * 0.72,
+                                             width: radio * 0.16, height: radio * 0.16))
+                    // Etiqueta central dorada VIPER33
+                    let rEtiqueta = radio * 0.34
+                    dorado.setFill()
+                    c.fillEllipse(in: CGRect(x: -rEtiqueta, y: -rEtiqueta,
+                                             width: rEtiqueta * 2, height: rEtiqueta * 2))
+                    UIColor.black.setFill()
+                    c.fillEllipse(in: CGRect(x: -9 * S, y: -9 * S,
+                                             width: 18 * S, height: 18 * S))
+                    let textoVinilo = "VIPER33" as NSString
+                    let attrsVinilo: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: rEtiqueta * 0.30, weight: .black),
+                        .foregroundColor: UIColor.black]
+                    let tsVinilo = textoVinilo.size(withAttributes: attrsVinilo)
+                    textoVinilo.draw(at: CGPoint(x: -tsVinilo.width / 2,
+                                                 y: rEtiqueta * 0.22),
+                                     withAttributes: attrsVinilo)
+                    let textoLive = "LIVE" as NSString
+                    let attrsLive: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: rEtiqueta * 0.20, weight: .bold),
+                        .foregroundColor: UIColor.black.withAlphaComponent(0.75),
+                        .kern: 4]
+                    let tsLive = textoLive.size(withAttributes: attrsLive)
+                    textoLive.draw(at: CGPoint(x: -tsLive.width / 2,
+                                               y: -rEtiqueta * 0.52),
+                                   withAttributes: attrsLive)
+                    c.restoreGState()
                 case "Stinger":
                     dibujar(p < 0.5 ? desde : cgDestino, en: completo, zoom: zoom,
                             espejo: p < 0.5 ? espejoDesde : espejoPrograma)
@@ -914,6 +1057,22 @@ final class RealizadorModelo: ObservableObject {
                     }
                 }
             }
+
+            // Sticker de Jose sobre el programa: se ve y queda grabado
+            if let sticker = e.sticker {
+                let anchoSticker = W * 0.38 * CGFloat(e.stickerEscala)
+                let altoSticker = anchoSticker * sticker.size.height
+                    / max(1, sticker.size.width)
+                let rectSticker = CGRect(
+                    x: CGFloat(e.stickerX) * W - anchoSticker / 2,
+                    y: CGFloat(e.stickerY) * H - altoSticker / 2,
+                    width: anchoSticker, height: altoSticker)
+                c.saveGState()
+                c.setShadow(offset: CGSize(width: 0, height: 4 * S), blur: 10 * S,
+                            color: UIColor.black.withAlphaComponent(0.4).cgColor)
+                sticker.draw(in: rectSticker)
+                c.restoreGState()
+            }
         }
     }
 }
@@ -924,6 +1083,8 @@ struct RealizadorView: View {
     var volver: () -> Void
     @StateObject private var m = RealizadorModelo()
     @State private var verGrabaciones = false
+    @State private var verStickers = false
+    @State private var ultimaMagnificacion: CGFloat = 1
     private let fondo = Color(red: 0.07, green: 0.07, blue: 0.09)
     private let tarjeta = Color(red: 0.13, green: 0.13, blue: 0.16)
 
@@ -962,6 +1123,7 @@ struct RealizadorView: View {
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $verGrabaciones) { GrabacionesView() }
+        .sheet(isPresented: $verStickers) { rejillaStickers }
         .onAppear { m.arrancar() }
         .onDisappear { m.parar() }
     }
@@ -1031,6 +1193,33 @@ struct RealizadorView: View {
                 Image(uiImage: img).resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            if m.stickerIndice != nil {
+                GeometryReader { geo in
+                    Color.clear.contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 2)
+                            .onChanged { valor in
+                                let aspecto = (m.programaImagen?.size.width ?? 720)
+                                    / max(1, m.programaImagen?.size.height ?? 1280)
+                                let anchoVista = min(geo.size.width,
+                                                     geo.size.height * aspecto)
+                                let altoVista = anchoVista / aspecto
+                                let origenX = (geo.size.width - anchoVista) / 2
+                                let origenY = (geo.size.height - altoVista) / 2
+                                m.moverStickerA(
+                                    x: Double((valor.location.x - origenX)
+                                              / max(1, anchoVista)),
+                                    y: Double((valor.location.y - origenY)
+                                              / max(1, altoVista)))
+                            })
+                        .simultaneousGesture(MagnificationGesture()
+                            .onChanged { valor in
+                                let factor = valor / max(0.01, ultimaMagnificacion)
+                                ultimaMagnificacion = valor
+                                m.escalarSticker(Double(factor))
+                            }
+                            .onEnded { _ in ultimaMagnificacion = 1 })
+                }
+            }
             HStack(spacing: 8) {
                 Text("PROGRAMA")
                     .font(.caption).negrita().trackingViper(1.5)
@@ -1059,6 +1248,28 @@ struct RealizadorView: View {
                 }
             }
             .padding(12)
+            if m.stickerIndice != nil {
+                HStack(spacing: 8) {
+                    Button { m.escalarSticker(0.85) } label: {
+                        Image(systemName: "minus").font(.headline).negrita()
+                            .padding(10).background(.black.opacity(0.6))
+                            .foregroundStyle(.white).clipShape(Circle())
+                    }
+                    Button { m.escalarSticker(1.18) } label: {
+                        Image(systemName: "plus").font(.headline).negrita()
+                            .padding(10).background(.black.opacity(0.6))
+                            .foregroundStyle(.white).clipShape(Circle())
+                    }
+                    Button { m.quitarSticker() } label: {
+                        Image(systemName: "xmark").font(.headline).negrita()
+                            .padding(10).background(Color.red.opacity(0.85))
+                            .foregroundStyle(.white).clipShape(Circle())
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topTrailing)
+                .padding(12)
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16)
@@ -1121,6 +1332,50 @@ struct RealizadorView: View {
         }
     }
 
+    private var rejillaStickers: some View {
+        NavigationView {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 12)],
+                          spacing: 12) {
+                    ForEach(1...27, id: \.self) { indice in
+                        Button {
+                            m.ponerSticker(indice)
+                            verStickers = false
+                        } label: {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 14)
+                                    .fill(m.stickerIndice == indice
+                                          ? doradoViper.opacity(0.35)
+                                          : Color.white.opacity(0.08))
+                                if let img = m.imagenSticker(indice) {
+                                    Image(uiImage: img).resizable()
+                                        .scaledToFit().padding(6)
+                                }
+                            }
+                            .frame(height: 104)
+                        }
+                    }
+                }
+                .padding(16)
+                if m.stickerIndice != nil {
+                    Button(role: .destructive) {
+                        m.quitarSticker(); verStickers = false
+                    } label: {
+                        Label("Quitar sticker", systemImage: "trash.fill")
+                            .font(.headline)
+                    }
+                    .padding(.bottom, 20)
+                }
+            }
+            .background(fondo.ignoresSafeArea())
+            .navigationTitle("Stickers")
+            .toolbar {
+                Button("Cerrar") { verStickers = false }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
     private func imgEsHorizontal(_ clave: String) -> Bool {
         guard let img = m.imagenes[clave] else { return false }
         return img.size.width > img.size.height
@@ -1160,6 +1415,8 @@ struct RealizadorView: View {
                     chip("Destello", icono: "sun.max.fill", activo: m.transicionTipo == "Destello") { m.transicionTipo = "Destello" }
                     chip("Círculo", icono: "record.circle", activo: m.transicionTipo == "Círculo") { m.transicionTipo = "Círculo" }
                     chip("Estela", icono: "wind", activo: m.transicionTipo == "Estela") { m.transicionTipo = "Estela" }
+                    chip("Explosión", icono: "burst.fill", activo: m.transicionTipo == "Explosión") { m.transicionTipo = "Explosión" }
+                    chip("Vinilo", icono: "opticaldisc.fill", activo: m.transicionTipo == "Vinilo") { m.transicionTipo = "Vinilo" }
                 }
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1190,6 +1447,7 @@ struct RealizadorView: View {
                     chip("Espectro", icono: "chart.bar.fill", activo: m.espectroVisible) { m.espectroVisible.toggle() }
                     chip("Onda RB", icono: "waveform", activo: m.ondaRekordbox) { m.ondaRekordbox.toggle() }
                     chip("Empuje", icono: "video.fill", activo: m.empujeActivo) { m.empujeActivo.toggle() }
+                    chip("Stickers", icono: "face.smiling.fill", activo: m.stickerIndice != nil) { verStickers = true }
                     chip("Zoom −", icono: "minus.magnifyingglass", activo: false) {
                         m.zoomNivel = max(1.0, m.zoomNivel - 0.15)
                     }
