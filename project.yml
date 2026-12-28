@@ -10,11 +10,11 @@ targets:
     info:
       path: MultiCamViper33/Info.plist
       properties:
-        CFBundleDisplayName: MultiCam Viper33
+        CFBundleDisplayName: Viper33 Live
         NSCameraUsageDescription: Cámara para grabar tus sesiones DJ
         NSMicrophoneUsageDescription: Grabar el sonido de la Opus Quad conectado al iPad
         NSPhotoLibraryAddUsageDescription: Guardar tus sesiones grabadas en Fotos
-        NSPhotoLibraryUsageDescription: Ver y reproducir tus sesiones del álbum MultiCam Viper33
+        NSPhotoLibraryUsageDescription: Ver y reproducir tus sesiones del álbum Viper33 Live
         NSLocalNetworkUsageDescription: Conectar cámaras y realizador en tu wifi
         NSBonjourServices: [_multicam._tcp]
         UILaunchStoryboardName: ""
