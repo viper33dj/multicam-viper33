@@ -2,7 +2,11 @@ name: Build IPA
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-26-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-15-intel, macos-26, macos-15]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Instalar XcodeGen
@@ -21,5 +25,5 @@ jobs:
           zip -r MultiCamViper33.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: MultiCamViper33-ipa
+          name: MultiCamViper33-ipa-${{ matrix.runner }}
           path: MultiCamViper33.ipa
