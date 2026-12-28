@@ -94,6 +94,15 @@ final class RealizadorModelo: ObservableObject {
     @Published var logoVisible = true
     @Published var rotuloVisible = true
     @Published var beatActivo = false
+    // Ajuste fino de sincronía del beat en ms (+ retrasa el efecto para
+    // igualarlo a la imagen, que llega por wifi con retardo). Guardado.
+    @Published var ajusteBeatMs: Double =
+        UserDefaults.standard.object(forKey: "ajusteBeatMs") as? Double ?? 80 {
+        didSet {
+            UserDefaults.standard.set(ajusteBeatMs, forKey: "ajusteBeatMs")
+            monitor.ajusteSegundos = ajusteBeatMs / 1000
+        }
+    }
     @Published var espectroVisible = true
     @Published var empujeActivo = false
     @Published var zoomNivel: Double = 1.0
@@ -118,7 +127,12 @@ final class RealizadorModelo: ObservableObject {
     private var introInicio: Date? = nil
     private var rotuloDesde = Date()
     private var espectro: [Float] = Array(repeating: 0, count: 24)
-    private var ultimoBeat = Date.distantPast
+    // PLL de beat: ancla = instante de un golpe ya corregido por el ajuste,
+    // periodo = segundos entre golpes. El compositor extrapola los golpes
+    // siguientes y dispara el efecto justo en el golpe, no tras detectarlo.
+    private var beatAncla = Date.distantPast
+    private var beatPeriodo: Double = 0
+    private var beatValidoHasta = Date.distantPast
     private lazy var logo: UIImage? = cargarLogoViper()
 
     func arrancar() {
@@ -126,11 +140,17 @@ final class RealizadorModelo: ObservableObject {
         monitor.alRecibirAudio = { [weak self] buffer in
             self?.grabador.anadirAudio(buffer)
         }
-        monitor.alAnalizar = { [weak self] espectro, bpm, beat in
+        monitor.ajusteSegundos = ajusteBeatMs / 1000
+        monitor.alAnalizar = { [weak self] espectro, bpm in
             guard let self else { return }
             self.espectro = espectro
-            if beat { self.ultimoBeat = Date() }
             if bpm != self.bpm { DispatchQueue.main.async { self.bpm = bpm } }
+        }
+        monitor.alBeat = { [weak self] ancla, periodo, validoHasta in
+            guard let self else { return }
+            self.beatAncla = ancla
+            self.beatPeriodo = periodo
+            self.beatValidoHasta = validoHasta
         }
         monitor.arrancar { [weak self] ok in
             if !ok {
@@ -139,7 +159,7 @@ final class RealizadorModelo: ObservableObject {
                 }
             }
         }
-        bucle = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
+        bucle = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             self?.componer()
         }
         let params = NWParameters.tcp
@@ -388,7 +408,8 @@ final class RealizadorModelo: ObservableObject {
             rotuloVisible: rotuloVisible, titulo: tituloTema,
             beatActivo: beatActivo, espectroVisible: espectroVisible,
             empuje: empujeActivo, zoom: zoomNivel, espectro: espectro,
-            ultimoBeat: ultimoBeat, introInicio: introInicio,
+            beatAncla: beatAncla, beatPeriodo: beatPeriodo,
+            beatValidoHasta: beatValidoHasta, introInicio: introInicio,
             rotuloDesde: rotuloDesde, grabando: grabando)
         colaComponer.async { [weak self] in
             guard let self else { return }
@@ -414,7 +435,8 @@ final class RealizadorModelo: ObservableObject {
         formatoGrabacionHorizontal: Bool?, filtro: String,
         logoVisible: Bool, rotuloVisible: Bool, titulo: String,
         beatActivo: Bool, espectroVisible: Bool, empuje: Bool,
-        zoom: Double, espectro: [Float], ultimoBeat: Date,
+        zoom: Double, espectro: [Float], beatAncla: Date,
+        beatPeriodo: Double, beatValidoHasta: Date,
         introInicio: Date?, rotuloDesde: Date, grabando: Bool)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
@@ -454,7 +476,16 @@ final class RealizadorModelo: ObservableObject {
             let fase = ahora.timeIntervalSince1970.truncatingRemainder(dividingBy: 16) / 16
             zoom *= 1 + 0.12 * CGFloat(fase < 0.5 ? fase * 2 : 2 - fase * 2)
         }
-        let dtBeat = ahora.timeIntervalSince(e.ultimoBeat)
+        // Fase dentro del compás según el PLL: 0 = justo en el golpe.
+        // Se mira 20 ms por delante para que el fotograma que se muestra
+        // caiga sobre el golpe y no un fotograma después.
+        var dtBeat = 99.0
+        if e.beatPeriodo > 0, ahora < e.beatValidoHasta {
+            let fase = ahora.addingTimeInterval(0.02)
+                .timeIntervalSince(e.beatAncla)
+            dtBeat = fase.truncatingRemainder(dividingBy: e.beatPeriodo)
+            if dtBeat < 0 { dtBeat += e.beatPeriodo }
+        }
         if e.beatActivo, dtBeat < 0.4 {
             zoom *= 1 + 0.05 * CGFloat(exp(-dtBeat * 8))
         }
@@ -932,6 +963,21 @@ struct RealizadorView: View {
                         .onSubmit { m.rotuloCambiado() }
                 }
             }
+            if m.beatActivo {
+                HStack(spacing: 12) {
+                    grupo("SINCRONÍA BEAT")
+                    Text("antes").font(.caption).foregroundStyle(.gray)
+                    Slider(value: $m.ajusteBeatMs, in: -200...200, step: 10)
+                        .tint(doradoViper).frame(maxWidth: 420)
+                    Text("después").font(.caption).foregroundStyle(.gray)
+                    Text("\(Int(m.ajusteBeatMs)) ms")
+                        .font(.subheadline).bold().foregroundStyle(.white)
+                        .frame(width: 76, alignment: .leading)
+                    chip("0", icono: "arrow.counterclockwise", activo: false) {
+                        m.ajusteBeatMs = 0
+                    }
+                }
+            }
             Divider().overlay(Color.white.opacity(0.12))
             HStack(spacing: 16) {
                 Button { m.alternarGrabacion() } label: {
@@ -967,20 +1013,45 @@ struct RealizadorView: View {
     }
 }
 
-// MARK: - Monitor de audio del iPad: espectro, beat y BPM + paso al grabador
+// MARK: - Monitor de audio del iPad: espectro, beat sincronizado (PLL) y BPM
+//
+// Sincronía del efecto Beat, tres capas:
+// 1. Onset rápido: el bombo se detecta en el dominio temporal con un
+//    paso-bajo de graves y bloques de 256 muestras (~5 ms), con umbral
+//    adaptativo sobre el fondo. Antes se esperaba a la FFT de 1024 y a
+//    superar 2,2x la media: el flash llegaba tarde.
+// 2. PLL de beat: con el periodo y la fase estimados se predice el
+//    siguiente golpe y el compositor dispara el efecto justo en él,
+//    aunque la detección de ese golpe aún no haya llegado. Si falta un
+//    golpe (breakdown), sigue unos compases y luego se apaga solo.
+// 3. Compensación de retardo: la imagen llega por wifi con ~100 ms de
+//    retardo frente al audio USB, así que el ancla del efecto se retrasa
+//    `ajusteSegundos` (deslizador -200..+200 ms en la UI, guardado).
 
 final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     var alRecibirAudio: ((CMSampleBuffer) -> Void)?
-    var alAnalizar: (([Float], Int, Bool) -> Void)?
+    var alAnalizar: (([Float], Int) -> Void)?
+    // ancla (golpe corregido + ajuste), periodo, válido hasta
+    var alBeat: ((Date, Double, Date) -> Void)?
+    var ajusteSegundos: Double = 0.08
     private var sesion = AVCaptureSession()
     private let cola = DispatchQueue(label: "monitor.audio")
     private let fftSetup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))
     private var ventana = [Float](repeating: 0, count: 1024)
     private var ultimasMuestras = [Float](repeating: 0, count: 1024)
     private var espectroSuave = [Float](repeating: 0, count: 24)
-    private var energiaMedia: Float = 0.001
-    private var ultimoBeat = Date.distantPast
-    private var intervalos: [Double] = []
+
+    // Onset de bombo
+    private var pasoBajo: Float = 0
+    private var energiaFondo: Float = 1e-6
+    private var energiaPrevia: Float = 0
+    private var ultimoOnset = Date.distantPast
+
+    // PLL
+    private var periodo: Double = 0          // segundos por golpe, 0 = sin enganche
+    private var proximoGolpe: Date? = nil    // predicción del siguiente golpe
+    private var golpesSeguidos = 0
+    private var fallosSeguidos = 0
 
     override init() {
         super.init()
@@ -998,6 +1069,9 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
         let sesionAV = AVAudioSession.sharedInstance()
         try? sesionAV.setCategory(.playAndRecord, mode: .default,
                                   options: [.defaultToSpeaker, .allowBluetooth])
+        // Buffers pequeños: menos retardo entre el golpe y su detección
+        try? sesionAV.setPreferredSampleRate(48000)
+        try? sesionAV.setPreferredIOBufferDuration(0.005)
         try? sesionAV.setActive(true)
         if let usb = sesionAV.availableInputs?.first(where: { $0.portType == .usbAudio }) {
             try? sesionAV.setPreferredInput(usb)
@@ -1053,12 +1127,24 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
             }
         }
         guard !muestras.isEmpty else { return }
+        let sr = asbd.mSampleRate > 0 ? asbd.mSampleRate : 48000
+
+        // Instante real de la primera muestra según el reloj host de captura,
+        // para fechar el onset cuando sonó y no cuando llegó el buffer.
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+        let hostAhora = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        let inicioBuffer = (pts.isFinite && pts > 0 && hostAhora > pts)
+            ? Date().addingTimeInterval(-(hostAhora - pts))
+            : Date().addingTimeInterval(-Double(muestras.count) / sr)
+
+        detectarBombo(muestras: muestras, sr: sr, inicio: inicioBuffer)
+
+        // Espectro por FFT (solo visual, su retardo no importa)
         ultimasMuestras.append(contentsOf: muestras)
         if ultimasMuestras.count > 1024 {
             ultimasMuestras.removeFirst(ultimasMuestras.count - 1024)
         }
         guard ultimasMuestras.count == 1024, let fftSetup else { return }
-
         var real = [Float](repeating: 0, count: 512)
         var imag = [Float](repeating: 0, count: 512)
         var entrada = [Float](repeating: 0, count: 1024)
@@ -1076,15 +1162,115 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
                 vDSP_fft_zrip(fftSetup, &split, 1, 10, FFTDirection(kFFTDirection_Forward))
                 var mags = [Float](repeating: 0, count: 512)
                 vDSP_zvmags(&split, 1, &mags, 1, 512)
-                procesar(mags: mags, frecuencia: asbd.mSampleRate)
+                procesarEspectro(mags: mags, frecuencia: sr)
             }
         }
     }
 
-    private func procesar(mags: [Float], frecuencia: Double) {
-        let sr = frecuencia > 0 ? frecuencia : 44100
+    // Bombo en bloques de 256 muestras: paso-bajo ~180 Hz + subida brusca
+    // de energía de graves sobre un fondo adaptativo que no se contamina
+    // con los propios golpes.
+    private func detectarBombo(muestras: [Float], sr: Double, inicio: Date) {
+        let alfa = Float(1 - exp(-2 * Double.pi * 180 / sr))
+        let bloque = 256
+        var i = 0
+        while i < muestras.count {
+            let fin = min(i + bloque, muestras.count)
+            var energia: Float = 0
+            for j in i..<fin {
+                pasoBajo += alfa * (muestras[j] - pasoBajo)
+                energia += pasoBajo * pasoBajo
+            }
+            energia /= Float(fin - i)
+            // El onset se fecha al principio del bloque donde sube la energía
+            let tBloque = inicio.addingTimeInterval(Double(i) / sr)
+            let refractario = periodo > 0 ? max(0.24, periodo * 0.55) : 0.28
+            let esGolpe = energia > energiaFondo * 3.2
+                && energia > energiaPrevia * 1.7
+                && energia > 2e-6
+                && tBloque.timeIntervalSince(ultimoOnset) > refractario
+            if esGolpe {
+                registrarOnset(tBloque)
+            } else if energia < energiaFondo * 1.6 {
+                // El fondo solo aprende en los valles entre golpes
+                energiaFondo = energiaFondo * 0.97 + energia * 0.03
+            } else {
+                energiaFondo *= 1.0005   // deriva lenta si el nivel general sube
+            }
+            energiaPrevia = energia
+            i = fin
+        }
+    }
+
+    private func registrarOnset(_ t: Date) {
+        let intervalo = t.timeIntervalSince(ultimoOnset)
+        ultimoOnset = t
+
+        if periodo <= 0 {
+            // Sin enganche: el periodo sale del intervalo entre dos golpes
+            if intervalo > 0.33, intervalo < 1.05 {
+                periodo = intervalo
+                golpesSeguidos = 2
+            } else {
+                golpesSeguidos = 1
+            }
+            proximoGolpe = t.addingTimeInterval(periodo > 0 ? periodo : 0.5)
+            emitir(ancla: t)
+            return
+        }
+
+        // Golpe predicho más cercano a este onset
+        var predicho = proximoGolpe ?? t
+        while predicho.timeIntervalSince(t) < -periodo / 2 {
+            predicho = predicho.addingTimeInterval(periodo)
+        }
+        while predicho.timeIntervalSince(t) > periodo / 2 {
+            predicho = predicho.addingTimeInterval(-periodo)
+        }
+        let error = t.timeIntervalSince(predicho)
+
+        if abs(error) < periodo * 0.22 {
+            // Enganchado: corregir fase y periodo poco a poco (PLL)
+            fallosSeguidos = 0
+            golpesSeguidos += 1
+            let golpes = max(1.0, (intervalo / periodo).rounded())
+            let periodoMedido = intervalo / golpes
+            if periodoMedido > 0.33, periodoMedido < 1.05 {
+                periodo = periodo * 0.82 + periodoMedido * 0.18
+            }
+            periodo = min(1.05, max(0.33, periodo))
+            // Ancla suavizada entre predicción y onset real: sin tirones
+            let ancla = predicho.addingTimeInterval(error * 0.45)
+            proximoGolpe = ancla.addingTimeInterval(periodo)
+            emitir(ancla: ancla)
+        } else {
+            // Fuera de fase: puede ser un redoble, un cambio de tema o un
+            // falso positivo. Tres seguidos y se reengancha desde cero.
+            fallosSeguidos += 1
+            if fallosSeguidos >= 3 {
+                periodo = 0
+                golpesSeguidos = 1
+                fallosSeguidos = 0
+                proximoGolpe = nil
+                if intervalo > 0.33, intervalo < 1.05 { periodo = intervalo }
+                if periodo > 0 { proximoGolpe = t.addingTimeInterval(periodo) }
+                emitir(ancla: t)
+            }
+            // Si es un fallo suelto no se toca la fase: el PLL sigue solo
+        }
+    }
+
+    private func emitir(ancla: Date) {
+        let p = periodo > 0 ? periodo : 0.5
+        // Válido unos compases tras el último onset: en un breakdown el
+        // efecto sigue al tempo un poco y luego se apaga solo.
+        let validoHasta = ultimoOnset.addingTimeInterval(p * 6 + 0.3)
+        alBeat?(ancla.addingTimeInterval(ajusteSegundos), p, validoHasta)
+    }
+
+    private func procesarEspectro(mags: [Float], frecuencia: Double) {
+        let sr = frecuencia > 0 ? frecuencia : 48000
         let hzPorBin = sr / 1024
-        // Espectro: 24 barras logarítmicas 40 Hz - 12 kHz
         var barras = [Float](repeating: 0, count: 24)
         for i in 0..<24 {
             let f0 = 40 * pow(12000.0 / 40.0, Double(i) / 24)
@@ -1099,32 +1285,9 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
         for i in 0..<24 {
             espectroSuave[i] = max(barras[i], espectroSuave[i] * 0.82)
         }
-        // Beat: energía de graves (40-250 Hz) contra su media
-        let bGrave0 = max(1, Int(40 / hzPorBin))
-        let bGrave1 = max(bGrave0 + 1, Int(250 / hzPorBin))
-        var graves: Float = 0
-        for b in bGrave0..<min(bGrave1, 512) { graves += mags[b] }
-        graves /= Float(max(1, min(bGrave1, 512) - bGrave0))
-        let ahora = Date()
-        var beat = false
-        if graves > energiaMedia * 2.2, graves > 0.0005,
-           ahora.timeIntervalSince(ultimoBeat) > 0.28 {
-            beat = true
-            let intervalo = ahora.timeIntervalSince(ultimoBeat)
-            if intervalo < 1.2 {
-                intervalos.append(intervalo)
-                if intervalos.count > 8 { intervalos.removeFirst() }
-            }
-            ultimoBeat = ahora
-        }
-        energiaMedia = energiaMedia * 0.96 + graves * 0.04
-        var bpm = 0
-        if intervalos.count >= 3 {
-            let ordenados = intervalos.sorted()
-            let mediana = ordenados[ordenados.count / 2]
-            if mediana > 0 { bpm = Int((60 / mediana).rounded()) }
-        }
-        alAnalizar?(espectroSuave, bpm, beat)
+        let bpm = (periodo > 0 && golpesSeguidos >= 2)
+            ? Int((60 / periodo).rounded()) : 0
+        alAnalizar?(espectroSuave, bpm)
     }
 }
 
