@@ -25,6 +25,9 @@ extension View {
     @ViewBuilder func negrita() -> some View {
         if #available(iOS 16.0, *) { self.bold() } else { self }
     }
+    @ViewBuilder func trackingViper(_ valor: CGFloat) -> some View {
+        if #available(iOS 16.0, *) { self.tracking(valor) } else { self }
+    }
 }
 
 // videoRotationAngle es iOS 17; la versión Mac (Catalyst) baja a iOS 15
@@ -64,7 +67,7 @@ struct ContentView: View {
                     }
                     Text("MULTICAM")
                         .font(.system(size: 30, weight: .bold, design: .rounded))
-                        .tracking(8).foregroundStyle(.white)
+                        .trackingViper(8).foregroundStyle(.white)
                     Text("Estudio de grabación de Jose")
                         .font(.subheadline).foregroundStyle(.gray)
                     Spacer().frame(height: 8)
@@ -758,7 +761,7 @@ struct RealizadorView: View {
                                 programaView
                                 VStack(spacing: 10) {
                                     Text("CÁMARAS")
-                                        .font(.caption).negrita().tracking(2)
+                                        .font(.caption).negrita().trackingViper(2)
                                         .foregroundStyle(.gray)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     previas
@@ -813,7 +816,7 @@ struct RealizadorView: View {
             }
             Text("MULTICAM")
                 .font(.system(size: 17, weight: .bold, design: .rounded))
-                .tracking(3).foregroundStyle(.white)
+                .trackingViper(3).foregroundStyle(.white)
             Spacer()
             if m.bpm > 0 {
                 Label("\(m.bpm) BPM", systemImage: "metronome.fill")
@@ -844,7 +847,7 @@ struct RealizadorView: View {
             }
             HStack(spacing: 8) {
                 Text("PROGRAMA")
-                    .font(.caption).negrita().tracking(1.5)
+                    .font(.caption).negrita().trackingViper(1.5)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(Color.red).foregroundStyle(.white).cornerRadius(7)
                 if let clave = m.programa {
@@ -931,7 +934,7 @@ struct RealizadorView: View {
     }
 
     private func grupo(_ titulo: String) -> some View {
-        Text(titulo).font(.caption2).negrita().tracking(1.5).foregroundStyle(.gray)
+        Text(titulo).font(.caption2).negrita().trackingViper(1.5).foregroundStyle(.gray)
     }
 
     @ViewBuilder private var consola: some View {
