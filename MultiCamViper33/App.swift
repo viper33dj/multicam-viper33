@@ -5,6 +5,7 @@ import CoreImage
 import UIKit
 import Photos
 import Accelerate
+import AVKit
 
 @main
 struct MultiCamApp: App {
@@ -137,6 +138,10 @@ final class RealizadorModelo: ObservableObject {
     @Published var zoomNivel: Double = 1.0
     @Published var tituloTema = ""
     @Published var rotaciones: [String: Int] = [:]
+    @Published var espejos: [String: Bool] = [:]
+    @Published var ondaRekordbox = true
+    private var historialOnda: [MuestraOnda] = []
+    private var ultimaMuestraOnda = Date.distantPast
     private let candadoRotaciones = NSLock()
 
     private let grabador = Grabador()
@@ -170,9 +175,16 @@ final class RealizadorModelo: ObservableObject {
             self?.grabador.anadirAudio(buffer)
         }
         monitor.ajusteSegundos = ajusteBeatMs / 1000
-        monitor.alAnalizar = { [weak self] espectro, bpm in
+        monitor.alAnalizar = { [weak self] espectro, bpm, muestra in
             guard let self else { return }
             self.espectro = espectro
+            if Date().timeIntervalSince(self.ultimaMuestraOnda) > 0.05 {
+                self.ultimaMuestraOnda = Date()
+                self.historialOnda.append(muestra)
+                if self.historialOnda.count > 240 {
+                    self.historialOnda.removeFirst(self.historialOnda.count - 240)
+                }
+            }
             if bpm != self.bpm { DispatchQueue.main.async { self.bpm = bpm } }
         }
         monitor.alBeat = { [weak self] ancla, periodo, validoHasta in
@@ -316,6 +328,10 @@ final class RealizadorModelo: ObservableObject {
         return UIImage(cgImage: salida)
     }
 
+    func alternarEspejo(nombre: String) {
+        espejos[nombre] = !(espejos[nombre] ?? false)
+    }
+
     func girar(nombre: String) {
         conexiones[nombre]?.send(content: Data([0x47]), completion: .contentProcessed { _ in })
     }
@@ -439,7 +455,8 @@ final class RealizadorModelo: ObservableObject {
             empuje: empujeActivo, zoom: zoomNivel, espectro: espectro,
             beatAncla: beatAncla, beatPeriodo: beatPeriodo,
             beatValidoHasta: beatValidoHasta, introInicio: introInicio,
-            rotuloDesde: rotuloDesde, grabando: grabando)
+            rotuloDesde: rotuloDesde, grabando: grabando, espejos: espejos,
+            historialOnda: historialOnda, ondaRekordbox: ondaRekordbox)
         colaComponer.async { [weak self] in
             guard let self else { return }
             let resultado = self.dibujarPrograma(estado)
@@ -466,7 +483,9 @@ final class RealizadorModelo: ObservableObject {
         beatActivo: Bool, espectroVisible: Bool, empuje: Bool,
         zoom: Double, espectro: [Float], beatAncla: Date,
         beatPeriodo: Double, beatValidoHasta: Date,
-        introInicio: Date?, rotuloDesde: Date, grabando: Bool)
+        introInicio: Date?, rotuloDesde: Date, grabando: Bool,
+        espejos: [String: Bool], historialOnda: [MuestraOnda],
+        ondaRekordbox: Bool)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
         // Lienzo: en Partida lo manda el selector; grabando, el formato fijado al empezar
@@ -486,11 +505,17 @@ final class RealizadorModelo: ObservableObject {
         guard let cgDestino = imagenFiltrada(e.clave, e.destino, e.nDestino) else {
             return e.destino
         }
-        let otraClave = e.imagenes.keys.sorted().first { $0 != e.clave }
-        var cgOtra: CGImage? = nil
-        if let ok = otraClave, let oi = e.imagenes[ok] {
-            cgOtra = imagenFiltrada(ok, oi, e.contadores[ok] ?? 0)
+        let otrasClaves = e.imagenes.keys.sorted().filter { $0 != e.clave }
+        var cgOtras: [(clave: String, cg: CGImage)] = []
+        for ok in otrasClaves.prefix(2) {
+            if let oi = e.imagenes[ok],
+               let cg = imagenFiltrada(ok, oi, e.contadores[ok] ?? 0) {
+                cgOtras.append((ok, cg))
+            }
         }
+        let cgOtra = cgOtras.first?.cg
+        let espejoPrograma = e.espejos[e.clave] ?? false
+        let espejoDesde = e.transicion.flatMap { e.espejos[$0.desde] } ?? false
         var cgDesde: CGImage? = nil
         var progreso: CGFloat = 1
         if let t = e.transicion {
@@ -533,7 +558,8 @@ final class RealizadorModelo: ObservableObject {
             c.fill(CGRect(x: 0, y: 0, width: W, height: H))
 
             func dibujar(_ cg: CGImage, en rect: CGRect, zoom: CGFloat = 1,
-                          alfa: CGFloat = 1, ajusteCompleto: Bool = false) {
+                          alfa: CGFloat = 1, ajusteCompleto: Bool = false,
+                          espejo: Bool = false) {
                 c.saveGState()
                 c.clip(to: rect)
                 c.setAlpha(alfa)
@@ -544,26 +570,34 @@ final class RealizadorModelo: ObservableObject {
                 let dw = iw * escala, dh = ih * escala
                 let destino = CGRect(x: rect.midX - dw / 2, y: rect.midY - dh / 2,
                                      width: dw, height: dh)
-                // CGImage en contexto UIKit: voltear Y
-                c.translateBy(x: 0, y: destino.maxY)
-                c.scaleBy(x: 1, y: -1)
-                c.draw(cg, in: CGRect(x: destino.minX, y: 0,
-                                      width: destino.width, height: destino.height))
+                // CGImage en contexto UIKit: voltear Y (y X si espejo)
+                if espejo {
+                    c.translateBy(x: destino.maxX, y: destino.maxY)
+                    c.scaleBy(x: -1, y: -1)
+                    c.draw(cg, in: CGRect(x: 0, y: 0,
+                                          width: destino.width, height: destino.height))
+                } else {
+                    c.translateBy(x: 0, y: destino.maxY)
+                    c.scaleBy(x: 1, y: -1)
+                    c.draw(cg, in: CGRect(x: destino.minX, y: 0,
+                                          width: destino.width, height: destino.height))
+                }
                 c.restoreGState()
             }
             // Imagen entera sin cortar: fondo ambiente oscurecido + primer plano ajustado
-            func dibujarSinCorte(_ cg: CGImage, en rect: CGRect, zoom: CGFloat = 1) {
-                dibujar(cg, en: rect)
+            func dibujarSinCorte(_ cg: CGImage, en rect: CGRect, zoom: CGFloat = 1,
+                                 espejo: Bool = false) {
+                dibujar(cg, en: rect, espejo: espejo)
                 UIColor.black.withAlphaComponent(0.55).setFill()
                 c.fill(rect)
-                dibujar(cg, en: rect, zoom: zoom, ajusteCompleto: true)
+                dibujar(cg, en: rect, zoom: zoom, ajusteCompleto: true, espejo: espejo)
             }
             let completo = CGRect(x: 0, y: 0, width: W, height: H)
 
             if let p = introP {
                 // Intro con logo: negro, logo que crece, fundido al programa
                 if p > 0.75 { dibujar(cgDestino, en: completo, zoom: zoom,
-                                       alfa: (p - 0.75) / 0.25) }
+                                       alfa: (p - 0.75) / 0.25, espejo: espejoPrograma) }
                 let alfaLogo = p < 0.15 ? p / 0.15 : (p > 0.75 ? 1 - (p - 0.75) / 0.25 : 1)
                 if let logo {
                     let ancho = min(W * 0.82, 760 * S) * (0.92 + 0.08 * p)
@@ -590,20 +624,20 @@ final class RealizadorModelo: ObservableObject {
                 let p = progreso
                 switch t.tipo {
                 case "Fundido":
-                    dibujar(desde, en: completo, zoom: zoom)
-                    dibujar(cgDestino, en: completo, zoom: zoom, alfa: p)
+                    dibujar(desde, en: completo, zoom: zoom, espejo: espejoDesde)
+                    dibujar(cgDestino, en: completo, zoom: zoom, alfa: p, espejo: espejoPrograma)
                 case "Barrido":
-                    dibujar(desde, en: completo, zoom: zoom)
+                    dibujar(desde, en: completo, zoom: zoom, espejo: espejoDesde)
                     dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W * p, height: H),
-                            zoom: zoom)
+                            zoom: zoom, espejo: espejoPrograma)
                     dorado.setFill()
                     c.fill(CGRect(x: W * p - 3, y: 0, width: 6, height: H))
                 case "Zoom":
-                    dibujar(desde, en: completo, zoom: zoom)
+                    dibujar(desde, en: completo, zoom: zoom, espejo: espejoDesde)
                     dibujar(cgDestino, en: completo,
-                            zoom: zoom * (1.3 - 0.3 * p), alfa: p)
+                            zoom: zoom * (1.3 - 0.3 * p), alfa: p, espejo: espejoPrograma)
                 case "Flash":
-                    dibujar(cgDestino, en: completo, zoom: zoom)
+                    dibujar(cgDestino, en: completo, zoom: zoom, espejo: espejoPrograma)
                     UIColor.white.withAlphaComponent(sin(p * .pi) * 0.95).setFill()
                     c.fill(completo)
                 case "Glitch":
@@ -615,14 +649,15 @@ final class RealizadorModelo: ObservableObject {
                         let dx = CGFloat.random(in: -fuerza...fuerza)
                         dibujar(cgDestino,
                                 en: CGRect(x: dx, y: y, width: W, height: h + 1),
-                                zoom: zoom)
+                                zoom: zoom, espejo: espejoPrograma)
                     }
                     UIColor.red.withAlphaComponent(0.16 * (1 - p)).setFill()
                     c.fill(CGRect(x: 0, y: H * 0.3, width: W, height: 90))
                     UIColor.cyan.withAlphaComponent(0.16 * (1 - p)).setFill()
                     c.fill(CGRect(x: 0, y: H * 0.62, width: W, height: 70))
                 case "Stinger":
-                    dibujar(p < 0.5 ? desde : cgDestino, en: completo, zoom: zoom)
+                    dibujar(p < 0.5 ? desde : cgDestino, en: completo, zoom: zoom,
+                            espejo: p < 0.5 ? espejoDesde : espejoPrograma)
                     let bx = -W + p * 2 * W
                     let banda = CGRect(x: bx, y: 0, width: W, height: H)
                     UIColor(red: 0.08, green: 0.06, blue: 0.02, alpha: 1).setFill()
@@ -641,10 +676,10 @@ final class RealizadorModelo: ObservableObject {
                         c.restoreGState()
                     }
                 default:
-                    dibujar(cgDestino, en: completo, zoom: zoom)
+                    dibujar(cgDestino, en: completo, zoom: zoom, espejo: espejoPrograma)
                 }
             } else if e.layout == "PiP", let otra = cgOtra {
-                dibujar(cgDestino, en: completo, zoom: zoom)
+                dibujar(cgDestino, en: completo, zoom: zoom, espejo: espejoPrograma)
                 let otraHorizontal = otra.width > otra.height
                 let pw: CGFloat = otraHorizontal ? 384 * S : 216 * S
                 let ph: CGFloat = otraHorizontal ? 216 * S : 384 * S
@@ -653,29 +688,37 @@ final class RealizadorModelo: ObservableObject {
                                  width: pw, height: ph)
                 dorado.setFill()
                 c.fill(pip.insetBy(dx: -4, dy: -4))
-                dibujarSinCorte(otra, en: pip)
-            } else if e.layout == "Partida", let otra = cgOtra {
-                // Vertical: arriba/abajo en lienzo 9:16. Horizontal: lado a lado en 16:9.
-                // Ninguna cámara se corta: relleno ambiente + imagen ajustada entera.
-                if horizontal {
-                    dibujarSinCorte(cgDestino,
-                                    en: CGRect(x: 0, y: 0, width: W / 2, height: H),
-                                    zoom: zoom)
-                    dibujarSinCorte(otra,
-                                    en: CGRect(x: W / 2, y: 0, width: W / 2, height: H))
-                    dorado.setFill()
-                    c.fill(CGRect(x: W / 2 - 3, y: 0, width: 6, height: H))
-                } else {
-                    dibujarSinCorte(cgDestino,
-                                    en: CGRect(x: 0, y: 0, width: W, height: H / 2),
-                                    zoom: zoom)
-                    dibujarSinCorte(otra,
-                                    en: CGRect(x: 0, y: H / 2, width: W, height: H / 2))
-                    dorado.setFill()
-                    c.fill(CGRect(x: 0, y: H / 2 - 3, width: W, height: 6))
+                dibujarSinCorte(otra, en: pip, espejo: e.espejos[cgOtras[0].clave] ?? false)
+            } else if e.layout == "Partida", !cgOtras.isEmpty {
+                // Programa + hasta dos mas (tres camaras). Vertical: franjas
+                // que llenan todo el ancho, sin fondo a los lados (recorte
+                // centrado). Horizontal: columnas con imagen entera.
+                let celdas: [(cg: CGImage, espejo: Bool)] =
+                    [(cgDestino, espejoPrograma)] + cgOtras.map {
+                        ($0.cg, e.espejos[$0.clave] ?? false) }
+                let n = CGFloat(celdas.count)
+                for (i, celda) in celdas.enumerated() {
+                    let rect = horizontal
+                        ? CGRect(x: W * CGFloat(i) / n, y: 0, width: W / n, height: H)
+                        : CGRect(x: 0, y: H * CGFloat(i) / n, width: W, height: H / n)
+                    if horizontal {
+                        dibujarSinCorte(celda.cg, en: rect,
+                                        zoom: i == 0 ? zoom : 1, espejo: celda.espejo)
+                    } else {
+                        dibujar(celda.cg, en: rect,
+                                zoom: i == 0 ? zoom : 1, espejo: celda.espejo)
+                    }
+                    if i > 0 {
+                        dorado.setFill()
+                        if horizontal {
+                            c.fill(CGRect(x: W * CGFloat(i) / n - 3, y: 0, width: 6, height: H))
+                        } else {
+                            c.fill(CGRect(x: 0, y: H * CGFloat(i) / n - 3, width: W, height: 6))
+                        }
+                    }
                 }
             } else {
-                dibujar(cgDestino, en: completo, zoom: zoom)
+                dibujar(cgDestino, en: completo, zoom: zoom, espejo: espejoPrograma)
             }
 
             // Flash al beat
@@ -720,19 +763,45 @@ final class RealizadorModelo: ObservableObject {
                 baseEspectro = y - 16 * S
             }
 
-            // Espectro abajo
+            // Espectro abajo: onda desplazandose tipo Rekordbox (RGB por
+            // banda) o barras clasicas, segun el chip Onda
             if e.espectroVisible {
-                let n = e.espectro.count
-                let ancho = (W - 48 * S) / CGFloat(n)
-                for i in 0..<n {
-                    let v = CGFloat(min(1, e.espectro[i]))
-                    let h = max(3, v * 110 * S)
-                    let rect = CGRect(x: 24 * S + CGFloat(i) * ancho + 1,
-                                      y: baseEspectro - h,
-                                      width: ancho - 2, height: h)
-                    (i % 4 == 0 ? UIColor.white : dorado)
-                        .withAlphaComponent(0.85).setFill()
-                    c.fill(rect)
+                if e.ondaRekordbox, !e.historialOnda.isEmpty {
+                    let altoOnda = 96 * S
+                    let yOnda = baseEspectro - altoOnda
+                    UIColor.black.withAlphaComponent(0.45).setFill()
+                    c.fill(CGRect(x: 0, y: yOnda, width: W, height: altoOnda))
+                    let centro = yOnda + altoOnda / 2
+                    UIColor.white.withAlphaComponent(0.35).setFill()
+                    c.fill(CGRect(x: 0, y: centro - 1, width: W, height: 2))
+                    let paso = W / 240
+                    let inicioX = W - paso * CGFloat(e.historialOnda.count)
+                    for (i, mu) in e.historialOnda.enumerated() {
+                        let x = inicioX + CGFloat(i) * paso
+                        let bandas: [(Float, UIColor)] = [
+                            (mu.agudos, UIColor(red: 0.3, green: 0.6, blue: 1, alpha: 0.9)),
+                            (mu.medios, UIColor(red: 0.3, green: 0.95, blue: 0.4, alpha: 0.9)),
+                            (mu.graves, UIColor(red: 1, green: 0.25, blue: 0.2, alpha: 0.95))]
+                        for (v, color) in bandas {
+                            let h = max(2, CGFloat(min(1, v)) * altoOnda * 0.92)
+                            color.setFill()
+                            c.fill(CGRect(x: x, y: centro - h / 2,
+                                          width: max(1.5, paso - 0.6), height: h))
+                        }
+                    }
+                } else {
+                    let n = e.espectro.count
+                    let ancho = (W - 48 * S) / CGFloat(n)
+                    for i in 0..<n {
+                        let v = CGFloat(min(1, e.espectro[i]))
+                        let h = max(3, v * 110 * S)
+                        let rect = CGRect(x: 24 * S + CGFloat(i) * ancho + 1,
+                                          y: baseEspectro - h,
+                                          width: ancho - 2, height: h)
+                        (i % 4 == 0 ? UIColor.white : dorado)
+                            .withAlphaComponent(0.85).setFill()
+                        c.fill(rect)
+                    }
                 }
             }
         }
@@ -744,6 +813,7 @@ final class RealizadorModelo: ObservableObject {
 struct RealizadorView: View {
     var volver: () -> Void
     @StateObject private var m = RealizadorModelo()
+    @State private var verGrabaciones = false
     private let fondo = Color(red: 0.07, green: 0.07, blue: 0.09)
     private let tarjeta = Color(red: 0.13, green: 0.13, blue: 0.16)
 
@@ -781,6 +851,7 @@ struct RealizadorView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $verGrabaciones) { GrabacionesView() }
         .onAppear { m.arrancar() }
         .onDisappear { m.parar() }
     }
@@ -796,6 +867,11 @@ struct RealizadorView: View {
                 .font(.headline).foregroundStyle(.white)
             Text("Abre la app en los iPhones, elige «Soy una cámara»\ny ten todos en el mismo wifi.")
                 .multilineTextAlignment(.center).foregroundStyle(.gray)
+            Button { verGrabaciones = true } label: {
+                Label("Ver grabaciones", systemImage: "play.rectangle.fill")
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+            }
+            .background(tarjeta).foregroundStyle(.white).cornerRadius(12)
             Button("← Volver") { m.parar(); volver() }
                 .padding(.horizontal, 18).padding(.vertical, 10)
                 .background(tarjeta).foregroundStyle(.white).cornerRadius(12)
@@ -856,6 +932,13 @@ struct RealizadorView: View {
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(.black.opacity(0.55)).foregroundStyle(.white)
                         .cornerRadius(7)
+                    Button { m.alternarEspejo(nombre: clave) } label: {
+                        Label("Espejo", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill")
+                            .font(.subheadline).negrita()
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background((m.espejos[clave] ?? false) ? doradoViper : Color.black.opacity(0.55))
+                            .foregroundStyle((m.espejos[clave] ?? false) ? Color.black : Color.white).cornerRadius(7)
+                    }
                     Button { m.girar(nombre: clave) } label: {
                         Label("Girar", systemImage: "arrow.triangle.2.circlepath.camera")
                             .font(.subheadline).negrita()
@@ -880,6 +963,7 @@ struct RealizadorView: View {
                 Color.black
                 if let img = m.imagenes[clave] {
                     Image(uiImage: img).resizable().scaledToFit()
+                        .scaleEffect(x: (m.espejos[clave] ?? false) ? -1 : 1, y: 1)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 HStack(spacing: 6) {
@@ -894,6 +978,17 @@ struct RealizadorView: View {
                 .padding(.horizontal, 8).padding(.vertical, 5)
                 .background(.black.opacity(0.6)).foregroundStyle(.white)
                 .cornerRadius(7).padding(8)
+            }
+            .overlay(alignment: .topLeading) {
+                Button { m.alternarEspejo(nombre: clave) } label: {
+                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right.fill")
+                        .font(.subheadline).negrita()
+                        .padding(9)
+                        .background((m.espejos[clave] ?? false) ? doradoViper : Color.black.opacity(0.6))
+                        .foregroundStyle((m.espejos[clave] ?? false) ? Color.black : Color.white)
+                        .clipShape(Circle())
+                }
+                .padding(8)
             }
             .overlay(alignment: .topTrailing) {
                 Button { m.rotarImagenManual(nombre: clave) } label: {
@@ -977,6 +1072,7 @@ struct RealizadorView: View {
                     }
                     chip("Beat", icono: "bolt.heart.fill", activo: m.beatActivo) { m.beatActivo.toggle() }
                     chip("Espectro", icono: "chart.bar.fill", activo: m.espectroVisible) { m.espectroVisible.toggle() }
+                    chip("Onda RB", icono: "waveform", activo: m.ondaRekordbox) { m.ondaRekordbox.toggle() }
                     chip("Empuje", icono: "video.fill", activo: m.empujeActivo) { m.empujeActivo.toggle() }
                     chip("Zoom −", icono: "minus.magnifyingglass", activo: false) {
                         m.zoomNivel = max(1.0, m.zoomNivel - 0.15)
@@ -1028,6 +1124,13 @@ struct RealizadorView: View {
                     .background(m.grabando ? Color.red : Color.white.opacity(0.10))
                     .foregroundStyle(.white).cornerRadius(16)
                 }
+                Button { verGrabaciones = true } label: {
+                    Label("Ver grabaciones", systemImage: "play.rectangle.fill")
+                        .font(.headline).negrita()
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .background(Color.white.opacity(0.10))
+                        .foregroundStyle(.white).cornerRadius(16)
+                }
                 if let mensaje = m.mensaje {
                     Text(mensaje).font(.subheadline).foregroundStyle(.white)
                 }
@@ -1040,6 +1143,12 @@ struct RealizadorView: View {
         .background(tarjeta)
         .cornerRadius(18)
     }
+}
+
+struct MuestraOnda {
+    var graves: Float
+    var medios: Float
+    var agudos: Float
 }
 
 // MARK: - Monitor de audio del iPad: espectro, beat sincronizado (PLL) y BPM
@@ -1059,7 +1168,7 @@ struct RealizadorView: View {
 
 final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     var alRecibirAudio: ((CMSampleBuffer) -> Void)?
-    var alAnalizar: (([Float], Int) -> Void)?
+    var alAnalizar: (([Float], Int, MuestraOnda) -> Void)?
     // ancla (golpe corregido + ajuste), periodo, válido hasta
     var alBeat: ((Date, Double, Date) -> Void)?
     var ajusteSegundos: Double = 0.08
@@ -1214,9 +1323,11 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
             // El onset se fecha al principio del bloque donde sube la energía
             let tBloque = inicio.addingTimeInterval(Double(i) / sr)
             let refractario = periodo > 0 ? max(0.24, periodo * 0.55) : 0.28
-            let esGolpe = energia > energiaFondo * 3.2
-                && energia > energiaPrevia * 1.7
-                && energia > 2e-6
+            // Umbral alto y nivel minimo: con microfono, la TV o el ruido
+            // de sala no deben disparar el beat sin musica de verdad.
+            let esGolpe = energia > energiaFondo * 4.5
+                && energia > energiaPrevia * 2.0
+                && energia > 1.5e-4
                 && tBloque.timeIntervalSince(ultimoOnset) > refractario
             if esGolpe {
                 registrarOnset(tBloque)
@@ -1291,7 +1402,13 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
 
     private func emitir(ancla: Date) {
         let p = periodo > 0 ? periodo : 0.5
-        // Válido unos compases tras el último onset: en un breakdown el
+        // Sin periodicidad estable (menos de 4 golpes enganchados) no se
+        // dispara: golpes sueltos de TV/ruido no activan el efecto.
+        guard golpesSeguidos >= 4 else {
+            alBeat?(ancla.addingTimeInterval(ajusteSegundos), p, .distantPast)
+            return
+        }
+        // Valido unos compases tras el ultimo onset: en un breakdown el
         // efecto sigue al tempo un poco y luego se apaga solo.
         let validoHasta = ultimoOnset.addingTimeInterval(p * 6 + 0.3)
         alBeat?(ancla.addingTimeInterval(ajusteSegundos), p, validoHasta)
@@ -1314,9 +1431,20 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
         for i in 0..<24 {
             espectroSuave[i] = max(barras[i], espectroSuave[i] * 0.82)
         }
-        let bpm = (periodo > 0 && golpesSeguidos >= 2)
+        let bpm = (periodo > 0 && golpesSeguidos >= 4)
             ? Int((60 / periodo).rounded()) : 0
-        alAnalizar?(espectroSuave, bpm)
+        func banda(_ f0: Double, _ f1: Double) -> Float {
+            let b0 = max(1, Int(f0 / hzPorBin)), b1 = max(b0 + 1, Int(f1 / hzPorBin))
+            var suma: Float = 0
+            for b in b0..<min(b1, 512) { suma += mags[b] }
+            let media = suma / Float(max(1, min(b1, 512) - b0))
+            let db = 10 * log10(max(media, 1e-12))
+            return min(1, max(0, (db + 55) / 55))
+        }
+        let muestra = MuestraOnda(graves: banda(40, 200),
+                                  medios: banda(200, 2000),
+                                  agudos: banda(2000, 12000))
+        alAnalizar?(espectroSuave, bpm, muestra)
     }
 }
 
@@ -1336,7 +1464,7 @@ final class Grabador {
     private(set) var grabando = false
 
     func arrancar(ancho: Int, alto: Int, fin: @escaping (Bool) -> Void) {
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { estado in
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { estado in
             guard estado == .authorized || estado == .limited else {
                 fin(false); return
             }
@@ -1426,13 +1554,215 @@ final class Grabador {
             self.entradaAudio?.markAsFinished()
             esc.finishWriting {
                 guard esc.status == .completed else { fin(false); return }
-                PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-                } completionHandler: { ok, _ in fin(ok) }
+                Grabador.guardarEnAlbum(url: url, fin: fin)
             }
         }
     }
 }
+extension Grabador {
+    static let nombreAlbum = "MultiCam Viper33"
+
+    static func buscarAlbum() -> PHAssetCollection? {
+        let opciones = PHFetchOptions()
+        opciones.predicate = NSPredicate(format: "title = %@", nombreAlbum)
+        return PHAssetCollection.fetchAssetCollections(
+            with: .album, subtype: .any, options: opciones).firstObject
+    }
+
+    // Guarda en la fototeca y ademas en el album propio «MultiCam Viper33»,
+    // creandolo la primera vez. Si el album falla, guarda sin album.
+    static func guardarEnAlbum(url: URL, fin: @escaping (Bool) -> Void) {
+        func guardar(album: PHAssetCollection?) {
+            PHPhotoLibrary.shared().performChanges {
+                let solicitud = PHAssetChangeRequest
+                    .creationRequestForAssetFromVideo(atFileURL: url)
+                if let album, let marcador = solicitud?.placeholderForCreatedAsset,
+                   let cambioAlbum = PHAssetCollectionChangeRequest(for: album) {
+                    cambioAlbum.addAssets([marcador] as NSArray)
+                }
+            } completionHandler: { ok, _ in
+                if ok { fin(true) }
+                else if album != nil { guardar(album: nil) }
+                else { fin(false) }
+            }
+        }
+        if let album = buscarAlbum() {
+            guardar(album: album)
+        } else {
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetCollectionChangeRequest
+                    .creationRequestForAssetCollection(withTitle: nombreAlbum)
+            } completionHandler: { _, _ in
+                guardar(album: buscarAlbum())
+            }
+        }
+    }
+}
+
+// MARK: - Ver grabaciones (album propio, reproducir dentro de la app)
+
+final class GrabacionesModelo: ObservableObject {
+    @Published var activos: [PHAsset] = []
+    @Published var miniaturas: [String: UIImage] = [:]
+    @Published var mensaje: String? = nil
+    @Published var reproductor: AVPlayer? = nil
+    @Published var reproduciendo: String? = nil
+
+    func cargar() {
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] estado in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard estado == .authorized || estado == .limited else {
+                    self.mensaje = "Sin permiso de Fotos: activalo en Ajustes para ver las grabaciones."
+                    return
+                }
+                guard let album = Grabador.buscarAlbum() else {
+                    self.mensaje = "Aun no hay grabaciones en el album «MultiCam Viper33»."
+                    return
+                }
+                let opciones = PHFetchOptions()
+                opciones.sortDescriptors = [NSSortDescriptor(
+                    key: "creationDate", ascending: false)]
+                let resultado = PHAsset.fetchAssets(in: album, options: opciones)
+                var lista: [PHAsset] = []
+                resultado.enumerateObjects { activo, _, _ in
+                    if activo.mediaType == .video { lista.append(activo) }
+                }
+                self.activos = lista
+                self.mensaje = lista.isEmpty
+                    ? "Aun no hay grabaciones en el album «MultiCam Viper33»." : nil
+                for activo in lista { self.miniatura(activo) }
+            }
+        }
+    }
+
+    private func miniatura(_ activo: PHAsset) {
+        let opciones = PHImageRequestOptions()
+        opciones.deliveryMode = .opportunistic
+        PHImageManager.default().requestImage(
+            for: activo, targetSize: CGSize(width: 320, height: 320),
+            contentMode: .aspectFill, options: opciones) { [weak self] imagen, _ in
+            guard let imagen else { return }
+            DispatchQueue.main.async {
+                self?.miniaturas[activo.localIdentifier] = imagen
+            }
+        }
+    }
+
+    func reproducir(_ activo: PHAsset) {
+        let opciones = PHVideoRequestOptions()
+        opciones.deliveryMode = .automatic
+        PHImageManager.default().requestAVAsset(
+            forVideo: activo, options: opciones) { [weak self] avActivo, _, _ in
+            guard let avActivo else { return }
+            DispatchQueue.main.async {
+                let reproductor = AVPlayer(playerItem: AVPlayerItem(asset: avActivo))
+                self?.reproductor = reproductor
+                self?.reproduciendo = activo.localIdentifier
+                reproductor.play()
+            }
+        }
+    }
+
+    func pararReproduccion() {
+        reproductor?.pause()
+        reproductor = nil
+        reproduciendo = nil
+    }
+}
+
+struct GrabacionesView: View {
+    @StateObject private var m = GrabacionesModelo()
+    @Environment(\.dismiss) private var cerrar
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.07, green: 0.07, blue: 0.09).ignoresSafeArea()
+            VStack(spacing: 14) {
+                HStack(spacing: 12) {
+                    if let logo = cargarLogoViper() {
+                        Image(uiImage: logo).resizable().scaledToFit()
+                            .frame(height: 32)
+                    }
+                    Text("GRABACIONES").font(.headline).negrita()
+                        .trackingViper(2).foregroundStyle(.white)
+                    Spacer()
+                    Button("Cerrar") { m.pararReproduccion(); cerrar() }
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .background(Color.white.opacity(0.10))
+                        .foregroundStyle(.white).cornerRadius(11)
+                }
+                if let reproductor = m.reproductor {
+                    VideoPlayer(player: reproductor)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 420)
+                        .cornerRadius(16)
+                    Button("Parar") { m.pararReproduccion() }
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .background(Color.white.opacity(0.10))
+                        .foregroundStyle(.white).cornerRadius(11)
+                }
+                if let mensaje = m.mensaje {
+                    Text(mensaje).foregroundStyle(.gray)
+                        .multilineTextAlignment(.center).padding()
+                }
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(m.activos, id: \.localIdentifier) { activo in
+                            Button { m.reproducir(activo) } label: {
+                                HStack(spacing: 14) {
+                                    ZStack {
+                                        Color.black
+                                        if let mini = m.miniaturas[activo.localIdentifier] {
+                                            Image(uiImage: mini).resizable()
+                                                .scaledToFill()
+                                        }
+                                        Image(systemName: "play.circle.fill")
+                                            .font(.title).foregroundStyle(.white)
+                                    }
+                                    .frame(width: 96, height: 64)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(fecha(activo)).font(.subheadline)
+                                            .negrita().foregroundStyle(.white)
+                                        Text(duracion(activo)).font(.caption)
+                                            .foregroundStyle(.gray)
+                                    }
+                                    Spacer()
+                                    if m.reproduciendo == activo.localIdentifier {
+                                        Text("Sonando").font(.caption).negrita()
+                                            .foregroundStyle(doradoViper)
+                                    }
+                                }
+                                .padding(10)
+                                .background(Color(red: 0.13, green: 0.13, blue: 0.16))
+                                .cornerRadius(14)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .preferredColorScheme(.dark)
+        .onAppear { m.cargar() }
+        .onDisappear { m.pararReproduccion() }
+    }
+
+    private func fecha(_ activo: PHAsset) -> String {
+        guard let f = activo.creationDate else { return "Grabacion" }
+        let formato = DateFormatter()
+        formato.locale = Locale(identifier: "es_ES")
+        formato.dateFormat = "d MMM yyyy · HH:mm"
+        return formato.string(from: f)
+    }
+
+    private func duracion(_ activo: PHAsset) -> String {
+        let s = Int(activo.duration.rounded())
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
 // MARK: - Cámara (iPhone): se anuncia por Bonjour y envía JPEG por wifi, sin audio
 
 final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {

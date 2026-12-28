@@ -14,6 +14,7 @@ targets:
         NSCameraUsageDescription: Cámara para grabar tus sesiones DJ
         NSMicrophoneUsageDescription: Grabar el sonido de la Opus Quad conectado al iPad
         NSPhotoLibraryAddUsageDescription: Guardar tus sesiones grabadas en Fotos
+        NSPhotoLibraryUsageDescription: Ver y reproducir tus sesiones del álbum MultiCam Viper33
         NSLocalNetworkUsageDescription: Conectar cámaras y realizador en tu wifi
         NSBonjourServices: [_multicam._tcp]
         UILaunchStoryboardName: ""
