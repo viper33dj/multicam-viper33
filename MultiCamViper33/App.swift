@@ -106,13 +106,21 @@ struct Transicion {
     var duracion: Double
 }
 
-struct StickerPuesto: Identifiable {
-    let id = UUID()
+struct StickerPuesto: Identifiable, Codable {
+    var id = UUID()
     var indice: Int
     var x: Double = 0.5
     var y: Double = 0.42
     var escala: Double = 1.0
     var fase: Double = Double.random(in: 0..<(2 * Double.pi))
+}
+
+// Posicion y tamano de un overlay (normalizados 0-1): sistema comun
+// para logo, marca, espectro, VU, contador y rotulo. Se recuerda.
+struct OverlayPos: Codable {
+    var x: Double
+    var y: Double
+    var escala: Double = 1.0
 }
 
 final class RealizadorModelo: ObservableObject {
@@ -128,7 +136,85 @@ final class RealizadorModelo: ObservableObject {
     @Published var transicionTipo = "Stinger"
     @Published var layout = "Solo"
     @Published var partidaVertical = true   // Partida: true = lienzo vertical, cámaras arriba/abajo; false = lienzo horizontal, lado a lado
-    private var formatoGrabacionHorizontal: Bool? = nil   // formato fijado al empezar a grabar
+    private var grabacionAncho: Int? = nil   // lienzo fijado al empezar a grabar
+    private var grabacionAlto: Int? = nil
+    // Opciones de Jose, recordadas entre sesiones
+    @Published var cuentaAtrasActiva: Bool =
+        UserDefaults.standard.object(forKey: "cuentaAtras") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(cuentaAtrasActiva, forKey: "cuentaAtras") } }
+    @Published var contadorBeatsVisible: Bool =
+        UserDefaults.standard.object(forKey: "contadorBeats") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(contadorBeatsVisible, forKey: "contadorBeats") } }
+    @Published var vuVisible: Bool =
+        UserDefaults.standard.object(forKey: "vuMeters") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(vuVisible, forKey: "vuMeters") } }
+    @Published var corteAutomatico: Bool =
+        UserDefaults.standard.object(forKey: "corteAutomatico") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(corteAutomatico, forKey: "corteAutomatico") } }
+    @Published var marcaVisible: Bool =
+        UserDefaults.standard.object(forKey: "marcaViper") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(marcaVisible, forKey: "marcaViper") } }
+    @Published var formatoGrabacion: String =
+        UserDefaults.standard.string(forKey: "formatoGrabacion") ?? "Auto" {
+        didSet { UserDefaults.standard.set(formatoGrabacion, forKey: "formatoGrabacion") } }
+    @Published var enCuentaAtras = false
+    private var cuentaAtrasInicio: Date? = nil
+    private var contadorGolpes = 0
+    private var ultimoAnclaContada: Date? = nil
+    private var ultimoCorteAutomatico = Date.distantPast
+    // Overlays colocables: posicion/tamano por clave, recordados
+    @Published var overlays: [String: OverlayPos] = RealizadorModelo.cargarOverlays() {
+        didSet { RealizadorModelo.guardarOverlays(overlays) } }
+    @Published var overlaySeleccionado: String? = nil
+    static let overlaysPorDefecto: [String: OverlayPos] = [
+        "logo": OverlayPos(x: 0.845, y: 0.075),
+        "marca": OverlayPos(x: 0.155, y: 0.045),
+        "espectro": OverlayPos(x: 0.5, y: 0.885),
+        "vu": OverlayPos(x: 0.5, y: 0.80),
+        "contador": OverlayPos(x: 0.5, y: 0.085),
+        "rotulo": OverlayPos(x: 0.5, y: 0.915),
+    ]
+    static func cargarOverlays() -> [String: OverlayPos] {
+        if let datos = UserDefaults.standard.data(forKey: "overlaysViper"),
+           let guardados = try? JSONDecoder().decode(
+               [String: OverlayPos].self, from: datos) {
+            return overlaysPorDefecto.merging(guardados) { _, g in g }
+        }
+        return overlaysPorDefecto
+    }
+    static func guardarOverlays(_ o: [String: OverlayPos]) {
+        if let datos = try? JSONEncoder().encode(o) {
+            UserDefaults.standard.set(datos, forKey: "overlaysViper")
+        }
+    }
+    func overlay(_ clave: String) -> OverlayPos {
+        overlays[clave] ?? Self.overlaysPorDefecto[clave]
+            ?? OverlayPos(x: 0.5, y: 0.5)
+    }
+    func moverOverlay(_ clave: String, x: Double, y: Double) {
+        var o = overlay(clave)
+        o.x = min(0.98, max(0.02, x)); o.y = min(0.98, max(0.02, y))
+        overlays[clave] = o
+        overlaySeleccionado = clave; stickerSeleccionado = nil
+    }
+    func escalarOverlay(_ clave: String, factor: Double) {
+        var o = overlay(clave)
+        o.escala = min(2.6, max(0.3, o.escala * factor))
+        overlays[clave] = o
+        overlaySeleccionado = clave; stickerSeleccionado = nil
+    }
+    func ocultarOverlay(_ clave: String) {
+        switch clave {
+        case "logo": logoVisible = false
+        case "marca": marcaVisible = false
+        case "espectro": espectroVisible = false
+        case "vu": vuVisible = false
+        case "contador": contadorBeatsVisible = false
+        case "rotulo": rotuloVisible = false
+        default: break
+        }
+        if overlaySeleccionado == clave { overlaySeleccionado = nil }
+    }
     @Published var filtro = "Natural"
     @Published var logoVisible = true
     @Published var rotuloVisible = true
@@ -151,7 +237,18 @@ final class RealizadorModelo: ObservableObject {
     @Published var ondaRekordbox = true
     // Stickers puestos sobre el programa (posicion normalizada 0-1).
     // Puede haber varios a la vez, cada uno movible entre mitades.
-    @Published var stickersPuestos: [StickerPuesto] = []
+    @Published var stickersPuestos: [StickerPuesto] = {
+        if let datos = UserDefaults.standard.data(forKey: "stickersPuestos"),
+           let guardados = try? JSONDecoder().decode(
+               [StickerPuesto].self, from: datos) { return guardados }
+        return []
+    }() {
+        didSet {
+            if let datos = try? JSONEncoder().encode(stickersPuestos) {
+                UserDefaults.standard.set(datos, forKey: "stickersPuestos")
+            }
+        }
+    }
     @Published var stickerSeleccionado: UUID? = nil
     // Animacion de stickers: opcion de Jose, recordada entre sesiones.
     // Apagada = todos quietos (los animados en su frame fijo);
@@ -184,22 +281,12 @@ final class RealizadorModelo: ObservableObject {
     func framesSticker(_ indice: Int) -> [UIImage] {
         if let f = cacheFrames[indice] { return f }
         var frames: [UIImage] = []
-        let carpeta = String(format: "anim-%02d", indice)
+        // Nombres unicos s04f00.png, s05f00.png, s27f00.png: Xcode aplana
+        // las carpetas y los f00.png repetidos daban error de compilacion
+        let prefijo = String(format: "s%02df", indice)
         if let urls = Bundle.main.urls(forResourcesWithExtension: "png",
-                                       subdirectory: "Stickers/\(carpeta)") {
-            frames = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
-                .compactMap { UIImage(contentsOfFile: $0.path) }
-        }
-        if frames.isEmpty,
-           let urls = Bundle.main.urls(forResourcesWithExtension: "png",
-                                       subdirectory: carpeta) {
-            frames = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
-                .compactMap { UIImage(contentsOfFile: $0.path) }
-        }
-        if frames.isEmpty,
-           let urls = Bundle.main.urls(forResourcesWithExtension: "png",
                                        subdirectory: nil) {
-            frames = urls.filter { $0.path.contains(carpeta) }
+            frames = urls.filter { $0.lastPathComponent.hasPrefix(prefijo) }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
                 .compactMap { UIImage(contentsOfFile: $0.path) }
         }
@@ -308,6 +395,30 @@ final class RealizadorModelo: ObservableObject {
             self.beatAncla = ancla
             self.beatPeriodo = periodo
             self.beatValidoHasta = validoHasta
+            // Contador de beats/compases y corte automatico al ritmo:
+            // cada onset enganchado suma los golpes transcurridos
+            guard periodo > 0, validoHasta > Date() else { return }
+            DispatchQueue.main.async {
+                if let ultima = self.ultimoAnclaContada {
+                    let diff = ancla.timeIntervalSince(ultima)
+                    guard diff > periodo * 0.5 else { return }
+                    self.contadorGolpes += max(1, Int((diff / periodo).rounded()))
+                } else {
+                    self.contadorGolpes += 1
+                }
+                self.ultimoAnclaContada = ancla
+                // Corte automatico: solo en inicio de frase de 8 golpes
+                // (golpe fuerte) y con minimo de 4 s entre cortes
+                if self.corteAutomatico, self.contadorGolpes % 8 == 0,
+                   Date().timeIntervalSince(self.ultimoCorteAutomatico) > 4,
+                   self.imagenes.count > 1, let actual = self.programa {
+                    let claves = self.imagenes.keys.sorted()
+                    if let i = claves.firstIndex(of: actual) {
+                        self.ultimoCorteAutomatico = Date()
+                        self.cambiarPrograma(claves[(i + 1) % claves.count])
+                    }
+                }
+            }
         }
         monitor.arrancar { [weak self] ok in
             if !ok {
@@ -472,10 +583,28 @@ final class RealizadorModelo: ObservableObject {
 
     func rotuloCambiado() { rotuloDesde = Date() }
 
+    func dimensionesLienzo() -> (ancho: CGFloat, alto: CGFloat) {
+        if grabando, let a = grabacionAncho, let h = grabacionAlto {
+            return (CGFloat(a), CGFloat(h))
+        }
+        switch formatoGrabacion {
+        case "Vertical": return (720, 1280)
+        case "Horizontal": return (1280, 720)
+        case "Cuadrado": return (1080, 1080)
+        default:
+            if layout == "Partida" {
+                return partidaVertical ? (720, 1280) : (1280, 720)
+            }
+            let img = programa.flatMap { imagenes[$0] }
+            let horizontal = (img?.size.width ?? 720) > (img?.size.height ?? 1280)
+            return horizontal ? (1280, 720) : (720, 1280)
+        }
+    }
+
     func alternarGrabacion() {
         if grabando {
             grabando = false
-            formatoGrabacionHorizontal = nil
+            grabacionAncho = nil; grabacionAlto = nil
             temporizador?.invalidate(); temporizador = nil
             grabador.parar { [weak self] ok in
                 DispatchQueue.main.async {
@@ -483,28 +612,44 @@ final class RealizadorModelo: ObservableObject {
                                        : "⚠️ No se pudo guardar en Fotos"
                 }
             }
-        } else {
+        } else if enCuentaAtras {
+            enCuentaAtras = false
+            cuentaAtrasInicio = nil
+            mensaje = "Cuenta atrás cancelada"
+        } else if cuentaAtrasActiva {
             mensaje = nil
-            let img = programa.flatMap { imagenes[$0] }
-            // En Partida manda el selector vertical/horizontal, no el formato de la cámara
-            let horizontal = layout == "Partida" ? !partidaVertical
-                : (img?.size.width ?? 720) > (img?.size.height ?? 1280)
-            formatoGrabacionHorizontal = horizontal
-            grabador.arrancar(ancho: horizontal ? 1280 : 720,
-                              alto: horizontal ? 720 : 1280) { [weak self] ok in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if ok {
-                        self.grabando = true
-                        self.introInicio = Date()
-                        self.rotuloDesde = Date().addingTimeInterval(2.0)
-                        self.segundosGrabacion = 0
-                        self.temporizador = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-                            self.segundosGrabacion += 1
-                        }
-                    } else {
-                        self.mensaje = "⚠️ Sin permiso de Fotos"
+            enCuentaAtras = true
+            cuentaAtrasInicio = Date()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                guard let self, self.enCuentaAtras else { return }
+                self.enCuentaAtras = false
+                self.cuentaAtrasInicio = nil
+                self.iniciarGrabacion()
+            }
+        } else {
+            iniciarGrabacion()
+        }
+    }
+
+    private func iniciarGrabacion() {
+        mensaje = nil
+        let dims = dimensionesLienzo()
+        grabacionAncho = Int(dims.ancho); grabacionAlto = Int(dims.alto)
+        grabador.arrancar(ancho: Int(dims.ancho),
+                          alto: Int(dims.alto)) { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok {
+                    self.grabando = true
+                    self.introInicio = Date()
+                    self.rotuloDesde = Date().addingTimeInterval(2.0)
+                    self.segundosGrabacion = 0
+                    self.temporizador = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+                        self.segundosGrabacion += 1
                     }
+                } else {
+                    self.grabacionAncho = nil; self.grabacionAlto = nil
+                    self.mensaje = "⚠️ Sin permiso de Fotos"
                 }
             }
         }
@@ -603,7 +748,7 @@ final class RealizadorModelo: ObservableObject {
             clave: clave, destino: imgDestino, nDestino: contadores[clave] ?? 0,
             imagenes: imagenes, contadores: contadores, transicion: transicion,
             layout: layout, partidaVertical: partidaVertical,
-            formatoGrabacionHorizontal: formatoGrabacionHorizontal,
+            lienzo: dimensionesLienzo(),
             filtro: filtro, logoVisible: logoVisible,
             rotuloVisible: rotuloVisible, titulo: tituloTema,
             beatActivo: beatActivo, espectroVisible: espectroVisible,
@@ -619,7 +764,11 @@ final class RealizadorModelo: ObservableObject {
                             fase: sp.fase,
                             animado: Self.stickersAnimados[sp.indice] != nil) }
             },
-            animarStickers: animarStickers)
+            animarStickers: animarStickers, overlays: overlays,
+            marcaVisible: marcaVisible, vuVisible: vuVisible,
+            contadorBeatsVisible: contadorBeatsVisible,
+            contadorGolpes: contadorGolpes,
+            cuentaAtrasInicio: enCuentaAtras ? cuentaAtrasInicio : nil)
         colaComponer.async { [weak self] in
             guard let self else { return }
             let resultado = self.dibujarPrograma(estado)
@@ -641,7 +790,7 @@ final class RealizadorModelo: ObservableObject {
         clave: String, destino: UIImage, nDestino: Int,
         imagenes: [String: UIImage], contadores: [String: Int],
         transicion: Transicion?, layout: String, partidaVertical: Bool,
-        formatoGrabacionHorizontal: Bool?, filtro: String,
+        lienzo: (ancho: CGFloat, alto: CGFloat), filtro: String,
         logoVisible: Bool, rotuloVisible: Bool, titulo: String,
         beatActivo: Bool, espectroVisible: Bool, empuje: Bool,
         zoom: Double, espectro: [Float], beatAncla: Date,
@@ -651,20 +800,18 @@ final class RealizadorModelo: ObservableObject {
         ondaRekordbox: Bool,
         stickers: [(img: UIImage, x: Double, y: Double, escala: Double,
                     fase: Double, animado: Bool)],
-        animarStickers: Bool)
+        animarStickers: Bool, overlays: [String: OverlayPos],
+        marcaVisible: Bool, vuVisible: Bool,
+        contadorBeatsVisible: Bool, contadorGolpes: Int,
+        cuentaAtrasInicio: Date?)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
-        // Lienzo: en Partida lo manda el selector; grabando, el formato fijado al empezar
-        let horizontal: Bool
-        if e.grabando, let fg = e.formatoGrabacionHorizontal {
-            horizontal = fg
-        } else if e.layout == "Partida" {
-            horizontal = !e.partidaVertical
-        } else {
-            horizontal = e.destino.size.width > e.destino.size.height
-        }
-        let W: CGFloat = horizontal ? 1280 : 720
-        let H: CGFloat = horizontal ? 720 : 1280
+        // Lienzo segun formato elegido (Auto/9:16/16:9/1:1); grabando,
+        // el fijado al empezar. En Partida manda su selector de direccion.
+        let W = e.lienzo.ancho
+        let H = e.lienzo.alto
+        let horizontal = W > H
+        let partidaHorizontal = !e.partidaVertical
         let S = min(W, H) / 720   // escala para overlays en ambos formatos
         let ahora = Date()
         let dorado = UIColor(red: 0.85, green: 0.65, blue: 0.25, alpha: 1)
@@ -1038,10 +1185,10 @@ final class RealizadorModelo: ObservableObject {
                         ($0.cg, e.espejos[$0.clave] ?? false) }
                 let n = CGFloat(celdas.count)
                 for (i, celda) in celdas.enumerated() {
-                    let rect = horizontal
+                    let rect = partidaHorizontal
                         ? CGRect(x: W * CGFloat(i) / n, y: 0, width: W / n, height: H)
                         : CGRect(x: 0, y: H * CGFloat(i) / n, width: W, height: H / n)
-                    if horizontal {
+                    if partidaHorizontal {
                         dibujarSinCorte(celda.cg, en: rect,
                                         zoom: i == 0 ? zoom : 1, espejo: celda.espejo)
                     } else {
@@ -1050,13 +1197,54 @@ final class RealizadorModelo: ObservableObject {
                     }
                     if i > 0 {
                         dorado.setFill()
-                        if horizontal {
+                        if partidaHorizontal {
                             c.fill(CGRect(x: W * CGFloat(i) / n - 3, y: 0, width: 6, height: H))
                         } else {
                             c.fill(CGRect(x: 0, y: H * CGFloat(i) / n - 3, width: W, height: 6))
                         }
                     }
                 }
+            } else if e.layout == "Rejilla", !cgOtras.isEmpty {
+                // Rejilla: todas las camaras en mosaico con marco dorado
+                let celdas: [(cg: CGImage, espejo: Bool)] =
+                    [(cgDestino, espejoPrograma)] + cgOtras.map {
+                        ($0.cg, e.espejos[$0.clave] ?? false) }
+                let rects: [CGRect]
+                if celdas.count == 2 {
+                    rects = horizontal
+                        ? [CGRect(x: 0, y: 0, width: W / 2, height: H),
+                           CGRect(x: W / 2, y: 0, width: W / 2, height: H)]
+                        : [CGRect(x: 0, y: 0, width: W, height: H / 2),
+                           CGRect(x: 0, y: H / 2, width: W, height: H / 2)]
+                } else {
+                    rects = [CGRect(x: 0, y: 0, width: W, height: H / 2),
+                             CGRect(x: 0, y: H / 2, width: W / 2, height: H / 2),
+                             CGRect(x: W / 2, y: H / 2, width: W / 2, height: H / 2)]
+                }
+                for (i, celda) in celdas.enumerated() {
+                    dibujar(celda.cg, en: rects[i].insetBy(dx: 3, dy: 3),
+                            zoom: i == 0 ? zoom : 1, espejo: celda.espejo)
+                    dorado.withAlphaComponent(i == 0 ? 0.95 : 0.45).setStroke()
+                    c.setLineWidth(i == 0 ? 5 : 3)
+                    c.stroke(rects[i].insetBy(dx: 3, dy: 3))
+                }
+            } else if e.layout == "Foco", !cgOtras.isEmpty {
+                // Foco: programa grande y las demas en columna lateral
+                let anchoFoco = W * 0.72
+                dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: anchoFoco, height: H),
+                        zoom: zoom, espejo: espejoPrograma)
+                let altoCelda = H / CGFloat(cgOtras.count)
+                for (i, otra) in cgOtras.enumerated() {
+                    let rect = CGRect(x: anchoFoco, y: altoCelda * CGFloat(i),
+                                      width: W - anchoFoco, height: altoCelda)
+                    dibujarSinCorte(otra.cg, en: rect.insetBy(dx: 3, dy: 3),
+                                    espejo: e.espejos[otra.clave] ?? false)
+                    dorado.withAlphaComponent(0.45).setStroke()
+                    c.setLineWidth(3)
+                    c.stroke(rect.insetBy(dx: 3, dy: 3))
+                }
+                dorado.setFill()
+                c.fill(CGRect(x: anchoFoco - 3, y: 0, width: 6, height: H))
             } else {
                 dibujar(cgDestino, en: completo, zoom: zoom, espejo: espejoPrograma)
             }
@@ -1067,55 +1255,218 @@ final class RealizadorModelo: ObservableObject {
                 c.fill(completo)
             }
 
-            // Logo transparente en esquina, integrado sin caja
+            // --- Overlays colocables: posicion y tamano guardados,
+            // integrados con sombra suave, sin cajas pegote ---
+            func posOverlay(_ clave: String) -> OverlayPos {
+                e.overlays[clave] ?? RealizadorModelo.overlaysPorDefecto[clave]
+                    ?? OverlayPos(x: 0.5, y: 0.5)
+            }
+
+            // Logo transparente, integrado sin caja
             if e.logoVisible, let logo {
-                let ancho = 190 * S
+                let o = posOverlay("logo")
+                let ancho = 190 * S * CGFloat(o.escala)
                 let alto = ancho * logo.size.height / max(1, logo.size.width)
                 c.saveGState()
                 c.setAlpha(0.95)
                 c.setShadow(offset: CGSize(width: 0, height: 2), blur: 6,
                             color: UIColor.black.withAlphaComponent(0.45).cgColor)
-                logo.draw(in: CGRect(x: W - ancho - 24 * S, y: 20 * S,
+                logo.draw(in: CGRect(x: CGFloat(o.x) * W - ancho / 2,
+                                     y: CGFloat(o.y) * H - alto / 2,
                                      width: ancho, height: alto))
                 c.restoreGState()
             }
 
-            // Rótulo inferior animado
-            var baseEspectro = H - 26 * S
-            if e.rotuloVisible {
-                let p = min(1, max(0, ahora.timeIntervalSince(e.rotuloDesde) / 0.5))
-                let suave = 1 - pow(1 - p, 3)
-                let x = -W * CGFloat(1 - suave)
-                let altoRotulo = 118 * S
-                let y = H - altoRotulo - 60 * S
-                UIColor.black.withAlphaComponent(0.45).setFill()
-                c.fill(CGRect(x: x, y: y, width: W, height: altoRotulo))
-                dorado.setFill()
-                c.fill(CGRect(x: x, y: y, width: 10 * S, height: altoRotulo))
-                let titulo = (e.titulo.isEmpty ? "VIPER33" : e.titulo) as NSString
-                titulo.draw(at: CGPoint(x: x + 34 * S, y: y + 14 * S), withAttributes: [
-                    .font: UIFont.systemFont(ofSize: 40 * S, weight: .bold),
-                    .foregroundColor: UIColor.white])
-                ("Elegancia en la cabina. Emoción en la pista." as NSString)
-                    .draw(at: CGPoint(x: x + 34 * S, y: y + 68 * S), withAttributes: [
-                        .font: UIFont.systemFont(ofSize: 25 * S, weight: .medium),
-                        .foregroundColor: dorado])
-                baseEspectro = y - 16 * S
+            // Marca @dj.viper33
+            if e.marcaVisible {
+                let o = posOverlay("marca")
+                let texto = "@dj.viper33" as NSString
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 34 * S * CGFloat(o.escala),
+                                             weight: .bold),
+                    .foregroundColor: dorado]
+                let ts = texto.size(withAttributes: attrs)
+                c.saveGState()
+                c.setShadow(offset: CGSize(width: 0, height: 2), blur: 6,
+                            color: UIColor.black.withAlphaComponent(0.6).cgColor)
+                texto.draw(at: CGPoint(x: CGFloat(o.x) * W - ts.width / 2,
+                                       y: CGFloat(o.y) * H - ts.height / 2),
+                           withAttributes: attrs)
+                c.restoreGState()
             }
 
-            // Espectro abajo: onda desplazandose tipo Rekordbox (RGB por
-            // banda) o barras clasicas, segun el chip Onda
-            if e.espectroVisible {
+            // Contador de beats/compases tipo Studio: 1-2-3-4 y frase de 8
+            if e.contadorBeatsVisible {
+                let o = posOverlay("contador")
+                let esc = CGFloat(o.escala)
+                let anchoPanel = 360 * S * esc, altoPanel = 82 * S * esc
+                let panel = CGRect(x: CGFloat(o.x) * W - anchoPanel / 2,
+                                   y: CGFloat(o.y) * H - altoPanel / 2,
+                                   width: anchoPanel, height: altoPanel)
+                UIColor.black.withAlphaComponent(0.45).setFill()
+                c.addPath(CGPath(roundedRect: panel, cornerWidth: 16 * S * esc,
+                                 cornerHeight: 16 * S * esc, transform: nil))
+                c.fillPath()
+                let enganchado = e.beatPeriodo > 0 && ahora < e.beatValidoHasta
+                let golpe = enganchado ? ((e.contadorGolpes % 4) + 4) % 4 : -1
+                let compas = enganchado
+                    ? (((e.contadorGolpes / 4) % 8) + 8) % 8 : -1
+                for i in 0..<4 {
+                    let r = 13 * S * esc
+                    let cx = panel.minX + anchoPanel * (0.16 + 0.17 * CGFloat(i))
+                    let cy = panel.minY + altoPanel * 0.38
+                    (i == golpe ? dorado
+                        : UIColor.white.withAlphaComponent(0.25)).setFill()
+                    c.fillEllipse(in: CGRect(x: cx - r, y: cy - r,
+                                             width: r * 2, height: r * 2))
+                    let num = "\(i + 1)" as NSString
+                    let attrsNum: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 17 * S * esc, weight: .bold),
+                        .foregroundColor: i == golpe ? UIColor.black : UIColor.white]
+                    let tsn = num.size(withAttributes: attrsNum)
+                    num.draw(at: CGPoint(x: cx - tsn.width / 2, y: cy - tsn.height / 2),
+                             withAttributes: attrsNum)
+                }
+                for i in 0..<8 {
+                    let bw = anchoPanel * 0.085, bh = 9 * S * esc
+                    let bx = panel.minX + anchoPanel * 0.08
+                        + CGFloat(i) * (bw + anchoPanel * 0.022)
+                    let by = panel.minY + altoPanel * 0.72
+                    (i <= compas ? dorado
+                        : UIColor.white.withAlphaComponent(0.22)).setFill()
+                    c.fill(CGRect(x: bx, y: by, width: bw, height: bh))
+                }
+                let etiqueta = (enganchado ? "FRASE \(compas + 1)/8"
+                                : "ESPERANDO BEAT") as NSString
+                let attrsE: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 16 * S * esc, weight: .bold),
+                    .foregroundColor: dorado, .kern: 2]
+                let tse = etiqueta.size(withAttributes: attrsE)
+                etiqueta.draw(at: CGPoint(x: panel.maxX - tse.width - 16 * S * esc,
+                                          y: panel.minY + altoPanel * 0.24),
+                              withAttributes: attrsE)
+            }
+
+            // Rotulo inferior animado, colocable
+            if e.rotuloVisible {
+                let o = posOverlay("rotulo")
+                let esc = CGFloat(o.escala)
+                let p = min(1, max(0, ahora.timeIntervalSince(e.rotuloDesde) / 0.5))
+                let suave = 1 - pow(1 - p, 3)
+                let anchoRotulo = W * esc
+                let altoRotulo = 118 * S * esc
+                let x = CGFloat(o.x) * W - anchoRotulo / 2
+                    - anchoRotulo * CGFloat(1 - suave)
+                let y = CGFloat(o.y) * H - altoRotulo / 2
+                UIColor.black.withAlphaComponent(0.45).setFill()
+                c.fill(CGRect(x: x, y: y, width: anchoRotulo, height: altoRotulo))
+                dorado.setFill()
+                c.fill(CGRect(x: x, y: y, width: 10 * S * esc, height: altoRotulo))
+                let titulo = (e.titulo.isEmpty ? "VIPER33" : e.titulo) as NSString
+                titulo.draw(at: CGPoint(x: x + 34 * S * esc, y: y + 14 * S * esc),
+                            withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 40 * S * esc, weight: .bold),
+                    .foregroundColor: UIColor.white])
+                ("Elegancia en la cabina. Emoción en la pista." as NSString)
+                    .draw(at: CGPoint(x: x + 34 * S * esc, y: y + 68 * S * esc),
+                          withAttributes: [
+                        .font: UIFont.systemFont(ofSize: 25 * S * esc, weight: .medium),
+                        .foregroundColor: dorado])
+            }
+
+            // VU-meters analogicos dorados L/R (alternativa al espectro)
+            if e.vuVisible {
+                let o = posOverlay("vu")
+                let esc = CGFloat(o.escala)
+                let anchoPanel = min(W * 0.78, 580 * S) * esc
+                let altoPanel = 158 * S * esc
+                let panel = CGRect(x: CGFloat(o.x) * W - anchoPanel / 2,
+                                   y: CGFloat(o.y) * H - altoPanel / 2,
+                                   width: anchoPanel, height: altoPanel)
+                UIColor.black.withAlphaComponent(0.50).setFill()
+                c.addPath(CGPath(roundedRect: panel, cornerWidth: 18 * S * esc,
+                                 cornerHeight: 18 * S * esc, transform: nil))
+                c.fillPath()
+                dorado.withAlphaComponent(0.7).setStroke()
+                c.setLineWidth(2 * S * esc)
+                c.addPath(CGPath(roundedRect: panel, cornerWidth: 18 * S * esc,
+                                 cornerHeight: 18 * S * esc, transform: nil))
+                c.strokePath()
+                let mitad = max(1, e.espectro.count / 2)
+                let nivelL = min(1, e.espectro.prefix(mitad)
+                    .reduce(0, +) / Float(mitad) * 1.35)
+                let nivelR = min(1, e.espectro.suffix(mitad)
+                    .reduce(0, +) / Float(mitad) * 1.35)
+                for (i, nivel) in [nivelL, nivelR].enumerated() {
+                    let cx = panel.minX + anchoPanel * (i == 0 ? 0.27 : 0.73)
+                    let cy = panel.minY + altoPanel * 0.82
+                    let radio = altoPanel * 0.66
+                    // Cara crema del medidor
+                    UIColor(red: 0.96, green: 0.90, blue: 0.76, alpha: 0.96).setFill()
+                    c.move(to: CGPoint(x: cx, y: cy))
+                    c.addArc(center: CGPoint(x: cx, y: cy), radius: radio,
+                             startAngle: .pi * 1.18, endAngle: .pi * 1.82,
+                             clockwise: false)
+                    c.closePath(); c.fillPath()
+                    // Marcas -20..+3, zona roja al final
+                    for k in 0...10 {
+                        let ang = CGFloat.pi * (1.18 + 0.64 * CGFloat(k) / 10)
+                        let r1 = radio * 0.82, r2 = radio * 0.96
+                        (k >= 8 ? UIColor.red : UIColor.black).setStroke()
+                        c.setLineWidth((k % 5 == 0 ? 3 : 1.6) * S * esc)
+                        c.move(to: CGPoint(x: cx + cos(ang) * r1,
+                                           y: cy + sin(ang) * r1))
+                        c.addLine(to: CGPoint(x: cx + cos(ang) * r2,
+                                              y: cy + sin(ang) * r2))
+                        c.strokePath()
+                    }
+                    // Aguja dorada con contrapeso
+                    let angAguja = CGFloat.pi
+                        * (1.18 + 0.64 * CGFloat(max(0, min(1, nivel))))
+                    dorado.setStroke()
+                    c.setLineWidth(4 * S * esc)
+                    c.move(to: CGPoint(x: cx - cos(angAguja) * radio * 0.18,
+                                       y: cy - sin(angAguja) * radio * 0.18))
+                    c.addLine(to: CGPoint(x: cx + cos(angAguja) * radio * 0.92,
+                                          y: cy + sin(angAguja) * radio * 0.92))
+                    c.strokePath()
+                    UIColor.black.setFill()
+                    let rp = 9 * S * esc
+                    c.fillEllipse(in: CGRect(x: cx - rp, y: cy - rp,
+                                             width: rp * 2, height: rp * 2))
+                    let etiqueta = (i == 0 ? "L" : "R") as NSString
+                    let attrsL: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 20 * S * esc, weight: .black),
+                        .foregroundColor: UIColor.black]
+                    let tsl = etiqueta.size(withAttributes: attrsL)
+                    etiqueta.draw(at: CGPoint(x: cx - tsl.width / 2,
+                                              y: cy - radio * 0.52),
+                                  withAttributes: attrsL)
+                }
+                let vu = "VU" as NSString
+                let attrsVU: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 17 * S * esc, weight: .bold),
+                    .foregroundColor: dorado, .kern: 3]
+                let tsvu = vu.size(withAttributes: attrsVU)
+                vu.draw(at: CGPoint(x: panel.midX - tsvu.width / 2,
+                                    y: panel.minY + 8 * S * esc),
+                        withAttributes: attrsVU)
+            } else if e.espectroVisible {
+                // Espectro colocable: onda Rekordbox o barras clasicas
+                let o = posOverlay("espectro")
+                let esc = CGFloat(o.escala)
+                let anchoPanel = W * esc
+                let x0 = CGFloat(o.x) * W - anchoPanel / 2
                 if e.ondaRekordbox, !e.historialOnda.isEmpty {
-                    let altoOnda = 96 * S
-                    let yOnda = baseEspectro - altoOnda
+                    let altoOnda = 96 * S * esc
+                    let yOnda = CGFloat(o.y) * H - altoOnda / 2
                     UIColor.black.withAlphaComponent(0.45).setFill()
-                    c.fill(CGRect(x: 0, y: yOnda, width: W, height: altoOnda))
+                    c.fill(CGRect(x: x0, y: yOnda, width: anchoPanel, height: altoOnda))
                     let centro = yOnda + altoOnda / 2
                     UIColor.white.withAlphaComponent(0.35).setFill()
-                    c.fill(CGRect(x: 0, y: centro - 1, width: W, height: 2))
-                    let paso = W / 240
-                    let inicioX = W - paso * CGFloat(e.historialOnda.count)
+                    c.fill(CGRect(x: x0, y: centro - 1, width: anchoPanel, height: 2))
+                    let paso = anchoPanel / 240
+                    let inicioX = x0 + anchoPanel - paso * CGFloat(e.historialOnda.count)
                     for (i, mu) in e.historialOnda.enumerated() {
                         let x = inicioX + CGFloat(i) * paso
                         let bandas: [(Float, UIColor)] = [
@@ -1131,12 +1482,13 @@ final class RealizadorModelo: ObservableObject {
                     }
                 } else {
                     let n = e.espectro.count
-                    let ancho = (W - 48 * S) / CGFloat(n)
+                    let ancho = (anchoPanel - 48 * S * esc) / CGFloat(n)
+                    let base = CGFloat(o.y) * H + 55 * S * esc
                     for i in 0..<n {
                         let v = CGFloat(min(1, e.espectro[i]))
-                        let h = max(3, v * 110 * S)
-                        let rect = CGRect(x: 24 * S + CGFloat(i) * ancho + 1,
-                                          y: baseEspectro - h,
+                        let h = max(3, v * 110 * S * esc)
+                        let rect = CGRect(x: x0 + 24 * S * esc + CGFloat(i) * ancho + 1,
+                                          y: base - h,
                                           width: ancho - 2, height: h)
                         (i % 4 == 0 ? UIColor.white : dorado)
                             .withAlphaComponent(0.85).setFill()
@@ -1151,10 +1503,15 @@ final class RealizadorModelo: ObservableObject {
             if !e.stickers.isEmpty {
                 let nCeldas = e.layout == "Partida"
                     ? max(1, 1 + cgOtras.count) : 1
-                let celdaW = (e.layout == "Partida" && horizontal)
-                    ? W / CGFloat(nCeldas) : W
-                let celdaH = (e.layout == "Partida" && !horizontal)
-                    ? H / CGFloat(nCeldas) : H
+                var celdaW = W, celdaH = H
+                if e.layout == "Partida" {
+                    if partidaHorizontal { celdaW = W / CGFloat(nCeldas) }
+                    else { celdaH = H / CGFloat(nCeldas) }
+                } else if e.layout == "Rejilla" {
+                    celdaW = W / 2; celdaH = H / 2
+                } else if e.layout == "Foco" {
+                    celdaW = W * 0.72
+                }
                 let baseSticker = 0.38 * min(celdaW, celdaH)
                 let t = ahora.timeIntervalSince1970
                 for sp in e.stickers {
@@ -1184,6 +1541,55 @@ final class RealizadorModelo: ObservableObject {
                                 color: UIColor.black.withAlphaComponent(0.4).cgColor)
                     sp.img.draw(in: rectSticker)
                     c.restoreGState()
+                }
+            }
+
+            // Cuenta atras 3-2-1 con logo, estilo DJ (antes de grabar)
+            if let inicio = e.cuentaAtrasInicio {
+                let t = ahora.timeIntervalSince(inicio)
+                if t < 3.0 {
+                    UIColor.black.withAlphaComponent(0.62).setFill()
+                    c.fill(completo)
+                    if let logo {
+                        let ancho = min(W * 0.66, 620 * S)
+                        let alto = ancho * logo.size.height / max(1, logo.size.width)
+                        c.saveGState(); c.setAlpha(0.95)
+                        logo.draw(in: CGRect(x: (W - ancho) / 2,
+                                             y: H * 0.16,
+                                             width: ancho, height: alto))
+                        c.restoreGState()
+                    }
+                    let numero = max(1, 3 - Int(t))
+                    let frac = CGFloat(t.truncatingRemainder(dividingBy: 1))
+                    let escalaNum = 1.25 - 0.25 * frac
+                    let texto = "\(numero)" as NSString
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 300 * S * escalaNum,
+                                                 weight: .black),
+                        .foregroundColor: dorado]
+                    let ts = texto.size(withAttributes: attrs)
+                    c.saveGState()
+                    c.setShadow(offset: CGSize(width: 0, height: 6 * S), blur: 18 * S,
+                                color: UIColor.black.withAlphaComponent(0.7).cgColor)
+                    texto.draw(at: CGPoint(x: (W - ts.width) / 2,
+                                           y: H / 2 - ts.height / 2 + 40 * S),
+                               withAttributes: attrs)
+                    c.restoreGState()
+                    // Anillo de progreso del segundo
+                    dorado.setStroke(); c.setLineWidth(10 * S)
+                    c.addArc(center: CGPoint(x: W / 2, y: H / 2 + 40 * S),
+                             radius: 215 * S,
+                             startAngle: -.pi / 2,
+                             endAngle: -.pi / 2 + 2 * .pi * frac,
+                             clockwise: false)
+                    c.strokePath()
+                    let prep = "PREPÁRATE…" as NSString
+                    let attrsP: [NSAttributedString.Key: Any] = [
+                        .font: UIFont.systemFont(ofSize: 34 * S, weight: .bold),
+                        .foregroundColor: UIColor.white, .kern: 6]
+                    let tsp = prep.size(withAttributes: attrsP)
+                    prep.draw(at: CGPoint(x: (W - tsp.width) / 2, y: H * 0.82),
+                              withAttributes: attrsP)
                 }
             }
         }
@@ -1319,13 +1725,17 @@ struct RealizadorView: View {
                     // una pantalla (celda en Partida), no a todo el lienzo
                     let lienzoW = m.programaImagen?.size.width ?? 720
                     let lienzoH = m.programaImagen?.size.height ?? 1280
-                    let horizontal = lienzoW > lienzoH
                     let nCeldas = m.layout == "Partida"
                         ? max(1, min(3, m.imagenes.count)) : 1
-                    let celdaW = (m.layout == "Partida" && horizontal)
-                        ? lienzoW / CGFloat(nCeldas) : lienzoW
-                    let celdaH = (m.layout == "Partida" && !horizontal)
-                        ? lienzoH / CGFloat(nCeldas) : lienzoH
+                    var celdaW = lienzoW, celdaH = lienzoH
+                    if m.layout == "Partida" {
+                        if !m.partidaVertical { celdaW = lienzoW / CGFloat(nCeldas) }
+                        else { celdaH = lienzoH / CGFloat(nCeldas) }
+                    } else if m.layout == "Rejilla" {
+                        celdaW = lienzoW / 2; celdaH = lienzoH / 2
+                    } else if m.layout == "Foco" {
+                        celdaW = lienzoW * 0.72
+                    }
                     let baseSticker = 0.38 * min(celdaW, celdaH)
                     ZStack {
                         ForEach(m.stickersPuestos) { sp in
@@ -1367,8 +1777,76 @@ struct RealizadorView: View {
                                                          factor: Double(factor))
                                     }
                                     .onEnded { _ in ultimaMagnificacion = 1 })
-                                .onTapGesture { m.stickerSeleccionado = sp.id }
+                                .onTapGesture { m.stickerSeleccionado = sp.id; m.overlaySeleccionado = nil }
                         }
+                    }
+                }
+            }
+            // Zonas tactiles de overlays: tocar selecciona (marco dorado
+            // solo en pantalla, nunca grabado), arrastrar mueve, pellizco
+            // redimensiona, doble clic oculta.
+            GeometryReader { geo in
+                let aspecto = (m.programaImagen?.size.width ?? 720)
+                    / max(1, m.programaImagen?.size.height ?? 1280)
+                let anchoVista = min(geo.size.width, geo.size.height * aspecto)
+                let altoVista = anchoVista / aspecto
+                let origenX = (geo.size.width - anchoVista) / 2
+                let origenY = (geo.size.height - altoVista) / 2
+                let lienzoW = m.programaImagen?.size.width ?? 720
+                let lienzoH = m.programaImagen?.size.height ?? 1280
+                let escS = min(lienzoW, lienzoH) / 720
+                let activos: [(String, CGFloat, CGFloat)] = [
+                    m.logoVisible ? ("logo", 190 * escS / lienzoW,
+                                     110 * escS / lienzoH) : nil,
+                    m.marcaVisible ? ("marca", 250 * escS / lienzoW,
+                                      52 * escS / lienzoH) : nil,
+                    m.contadorBeatsVisible ? ("contador", 360 * escS / lienzoW,
+                                              82 * escS / lienzoH) : nil,
+                    m.rotuloVisible ? ("rotulo", 1.0, 118 * escS / lienzoH) : nil,
+                    m.vuVisible ? ("vu", min(lienzoW * 0.78, 580 * escS) / lienzoW,
+                                   158 * escS / lienzoH)
+                        : (m.espectroVisible
+                           ? ("espectro", 1.0, 110 * escS / lienzoH) : nil),
+                ].compactMap { $0 }
+                ZStack {
+                    ForEach(activos, id: \.0) { (clave, fracW, fracH) in
+                        let o = m.overlay(clave)
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.white.opacity(0.001))
+                            .overlay(RoundedRectangle(cornerRadius: 10)
+                                .stroke(m.overlaySeleccionado == clave
+                                        ? doradoViper : Color.clear,
+                                        style: StrokeStyle(lineWidth: 1.5,
+                                                           dash: [6, 5])))
+                            .frame(width: max(48, fracW * CGFloat(o.escala) * anchoVista),
+                                   height: max(40, fracH * CGFloat(o.escala) * altoVista))
+                            .position(x: origenX + CGFloat(o.x) * anchoVista,
+                                      y: origenY + CGFloat(o.y) * altoVista)
+                            .gesture(DragGesture(minimumDistance: 2,
+                                    coordinateSpace: .named("programaViper"))
+                                .onChanged { valor in
+                                    m.moverOverlay(
+                                        clave,
+                                        x: Double((valor.location.x - origenX)
+                                                  / max(1, anchoVista)),
+                                        y: Double((valor.location.y - origenY)
+                                                  / max(1, altoVista)))
+                                })
+                            .simultaneousGesture(TapGesture(count: 2)
+                                .onEnded { m.ocultarOverlay(clave) })
+                            .simultaneousGesture(MagnificationGesture()
+                                .onChanged { valor in
+                                    let factor = valor
+                                        / max(0.01, ultimaMagnificacion)
+                                    ultimaMagnificacion = valor
+                                    m.escalarOverlay(clave,
+                                                     factor: Double(factor))
+                                }
+                                .onEnded { _ in ultimaMagnificacion = 1 })
+                            .onTapGesture {
+                                m.overlaySeleccionado = clave
+                                m.stickerSeleccionado = nil
+                            }
                     }
                 }
             }
@@ -1400,19 +1878,31 @@ struct RealizadorView: View {
                 }
             }
             .padding(12)
-            if m.stickerSeleccionado != nil {
+            if m.stickerSeleccionado != nil || m.overlaySeleccionado != nil {
                 HStack(spacing: 8) {
-                    Button { m.escalarStickerSeleccionado(0.85) } label: {
+                    Button {
+                        if let clave = m.overlaySeleccionado {
+                            m.escalarOverlay(clave, factor: 0.85)
+                        } else { m.escalarStickerSeleccionado(0.85) }
+                    } label: {
                         Image(systemName: "minus").font(.headline).negrita()
                             .padding(10).background(.black.opacity(0.6))
                             .foregroundStyle(.white).clipShape(Circle())
                     }
-                    Button { m.escalarStickerSeleccionado(1.18) } label: {
+                    Button {
+                        if let clave = m.overlaySeleccionado {
+                            m.escalarOverlay(clave, factor: 1.18)
+                        } else { m.escalarStickerSeleccionado(1.18) }
+                    } label: {
                         Image(systemName: "plus").font(.headline).negrita()
                             .padding(10).background(.black.opacity(0.6))
                             .foregroundStyle(.white).clipShape(Circle())
                     }
-                    Button { m.quitarStickerSeleccionado() } label: {
+                    Button {
+                        if let clave = m.overlaySeleccionado {
+                            m.ocultarOverlay(clave)
+                        } else { m.quitarStickerSeleccionado() }
+                    } label: {
                         Image(systemName: "xmark").font(.headline).negrita()
                             .padding(10).background(Color.red.opacity(0.85))
                             .foregroundStyle(.white).clipShape(Circle())
@@ -1583,6 +2073,7 @@ struct RealizadorView: View {
 
     @ViewBuilder private var consola: some View {
         VStack(alignment: .leading, spacing: 9) {
+            // Linea 1: transiciones de camara
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     grupo("TRANSICIÓN")
@@ -1601,38 +2092,54 @@ struct RealizadorView: View {
                     chip("Estela", icono: "wind", activo: m.transicionTipo == "Estela") { m.transicionTipo = "Estela" }
                     chip("Explosión", icono: "burst.fill", activo: m.transicionTipo == "Explosión") { m.transicionTipo = "Explosión" }
                     chip("Vinilo", icono: "opticaldisc.fill", activo: m.transicionTipo == "Vinilo") { m.transicionTipo = "Vinilo" }
+                    chip("Corte auto", icono: "bolt.horizontal.circle.fill", activo: m.corteAutomatico) { m.corteAutomatico.toggle() }
                 }
             }
+            // Linea 2: efectos de imagen y overlays colocables
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    grupo("EFECTOS")
+                    chip("Natural", icono: "camera.fill", activo: m.filtro == "Natural") { m.filtro = "Natural" }
+                    chip("Neón", icono: "lightbulb.fill", activo: m.filtro == "Neón") { m.filtro = "Neón" }
+                    chip("Dorado", icono: "sun.max.fill", activo: m.filtro == "Dorado") { m.filtro = "Dorado" }
+                    chip("B/N", icono: "circle.righthalf.filled", activo: m.filtro == "B/N") { m.filtro = "B/N" }
+                    grupo("OVERLAYS")
+                    chip("Logo", icono: "seal.fill", activo: m.logoVisible) { m.logoVisible.toggle() }
+                    chip("@dj.viper33", icono: "at", activo: m.marcaVisible) { m.marcaVisible.toggle() }
+                    chip("Rótulo", icono: "textformat", activo: m.rotuloVisible) {
+                        m.rotuloVisible.toggle(); m.rotuloCambiado()
+                    }
+                    chip("Beat", icono: "bolt.heart.fill", activo: m.beatActivo) { m.beatActivo.toggle() }
+                    chip("Contador", icono: "metronome.fill", activo: m.contadorBeatsVisible) { m.contadorBeatsVisible.toggle() }
+                    chip("Espectro", icono: "chart.bar.fill", activo: m.espectroVisible && !m.vuVisible) {
+                        m.espectroVisible.toggle(); if m.espectroVisible { m.vuVisible = false }
+                    }
+                    chip("Onda RB", icono: "waveform", activo: m.ondaRekordbox) { m.ondaRekordbox.toggle() }
+                    chip("VU", icono: "gauge.with.needle.fill", activo: m.vuVisible) { m.vuVisible.toggle() }
+                    chip("Empuje", icono: "video.fill", activo: m.empujeActivo) { m.empujeActivo.toggle() }
+                    chip("Stickers", icono: "face.smiling.fill", activo: !m.stickersPuestos.isEmpty) { verStickers = true }
+                    chip("Animar", icono: "wand.and.stars", activo: m.animarStickers) { m.animarStickers.toggle() }
+                }
+            }
+            // Linea 3: vista, formato de grabacion y ajustes
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     grupo("VISTA")
                     chip("Solo", icono: "rectangle.fill", activo: m.layout == "Solo") { m.layout = "Solo" }
                     chip("PiP", icono: "pip.fill", activo: m.layout == "PiP") { m.layout = "PiP" }
                     chip("Partida", icono: "rectangle.split.2x1.fill", activo: m.layout == "Partida") { m.layout = "Partida" }
+                    chip("Rejilla", icono: "square.grid.2x2.fill", activo: m.layout == "Rejilla") { m.layout = "Rejilla" }
+                    chip("Foco", icono: "rectangle.righthalf.inset.filled", activo: m.layout == "Foco") { m.layout = "Foco" }
                     if m.layout == "Partida" {
-                        grupo("PARTIDA")
                         chip("Vertical", icono: "arrow.up.and.down", activo: m.partidaVertical) { m.partidaVertical = true }
                         chip("Horizontal", icono: "arrow.left.and.right", activo: !m.partidaVertical) { m.partidaVertical = false }
                     }
-                    grupo("FILTRO")
-                    chip("Natural", icono: "camera.fill", activo: m.filtro == "Natural") { m.filtro = "Natural" }
-                    chip("Neón", icono: "lightbulb.fill", activo: m.filtro == "Neón") { m.filtro = "Neón" }
-                    chip("Dorado", icono: "sun.max.fill", activo: m.filtro == "Dorado") { m.filtro = "Dorado" }
-                    chip("B/N", icono: "circle.righthalf.filled", activo: m.filtro == "B/N") { m.filtro = "B/N" }
-                }
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    chip("Logo", icono: "seal.fill", activo: m.logoVisible) { m.logoVisible.toggle() }
-                    chip("Rótulo", icono: "textformat", activo: m.rotuloVisible) {
-                        m.rotuloVisible.toggle(); m.rotuloCambiado()
-                    }
-                    chip("Beat", icono: "bolt.heart.fill", activo: m.beatActivo) { m.beatActivo.toggle() }
-                    chip("Espectro", icono: "chart.bar.fill", activo: m.espectroVisible) { m.espectroVisible.toggle() }
-                    chip("Onda RB", icono: "waveform", activo: m.ondaRekordbox) { m.ondaRekordbox.toggle() }
-                    chip("Empuje", icono: "video.fill", activo: m.empujeActivo) { m.empujeActivo.toggle() }
-                    chip("Stickers", icono: "face.smiling.fill", activo: !m.stickersPuestos.isEmpty) { verStickers = true }
-                    chip("Animar", icono: "wand.and.stars", activo: m.animarStickers) { m.animarStickers.toggle() }
+                    grupo("FORMATO")
+                    chip("Auto", icono: "wand.and.rays", activo: m.formatoGrabacion == "Auto") { m.formatoGrabacion = "Auto" }
+                    chip("9:16", icono: "rectangle.portrait.fill", activo: m.formatoGrabacion == "Vertical") { m.formatoGrabacion = "Vertical" }
+                    chip("16:9", icono: "rectangle.fill", activo: m.formatoGrabacion == "Horizontal") { m.formatoGrabacion = "Horizontal" }
+                    chip("1:1", icono: "square.fill", activo: m.formatoGrabacion == "Cuadrado") { m.formatoGrabacion = "Cuadrado" }
+                    chip("Cuenta atrás", icono: "timer", activo: m.cuentaAtrasActiva) { m.cuentaAtrasActiva.toggle() }
                     chip("Zoom −", icono: "minus.magnifyingglass", activo: false) {
                         m.zoomNivel = max(1.0, m.zoomNivel - 0.15)
                     }
@@ -1676,7 +2183,7 @@ struct RealizadorView: View {
                                 Circle().fill(Color.red).frame(width: 24, height: 24)
                             }
                         }
-                        Text(m.grabando ? "Parar" : "Grabar sesión")
+                        Text(m.grabando ? "Parar" : (m.enCuentaAtras ? "Cancelar" : "Grabar sesión"))
                             .font(.headline).negrita()
                     }
                     .padding(.horizontal, 20).padding(.vertical, 10)
