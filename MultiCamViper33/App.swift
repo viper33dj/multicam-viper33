@@ -106,6 +106,15 @@ struct Transicion {
     var duracion: Double
 }
 
+struct StickerPuesto: Identifiable {
+    let id = UUID()
+    var indice: Int
+    var x: Double = 0.5
+    var y: Double = 0.42
+    var escala: Double = 1.0
+    var fase: Double = Double.random(in: 0..<(2 * Double.pi))
+}
+
 final class RealizadorModelo: ObservableObject {
     @Published var imagenes: [String: UIImage] = [:]
     @Published var nombres: [String: String] = [:]
@@ -140,12 +149,20 @@ final class RealizadorModelo: ObservableObject {
     @Published var rotaciones: [String: Int] = [:]
     @Published var espejos: [String: Bool] = [:]
     @Published var ondaRekordbox = true
-    // Sticker puesto sobre el programa (posicion normalizada 0-1)
-    @Published var stickerIndice: Int? = nil
-    @Published var stickerX: Double = 0.5
-    @Published var stickerY: Double = 0.42
-    @Published var stickerEscala: Double = 1.0
+    // Stickers puestos sobre el programa (posicion normalizada 0-1).
+    // Puede haber varios a la vez, cada uno movible entre mitades.
+    @Published var stickersPuestos: [StickerPuesto] = []
+    @Published var stickerSeleccionado: UUID? = nil
+    // Animacion de stickers: opcion de Jose, recordada entre sesiones.
+    // Apagada = todos quietos (los animados en su frame fijo);
+    // encendida = los animados se animan y los fijos se balancean suave.
+    @Published var animarStickers: Bool =
+        UserDefaults.standard.object(forKey: "animarStickers") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(animarStickers, forKey: "animarStickers") }
+    }
     private var cacheStickers: [Int: UIImage] = [:]
+    private var cacheFrames: [Int: [UIImage]] = [:]
+    static let stickersAnimados: [Int: Double] = [4: 10, 5: 24, 27: 24]  // indice: fps
 
     func imagenSticker(_ indice: Int) -> UIImage? {
         if let img = cacheStickers[indice] { return img }
@@ -163,18 +180,81 @@ final class RealizadorModelo: ObservableObject {
         return img
     }
 
+    // Frames del WebP animado original, extraidos a Stickers/anim-XX/fNN.png
+    func framesSticker(_ indice: Int) -> [UIImage] {
+        if let f = cacheFrames[indice] { return f }
+        var frames: [UIImage] = []
+        let carpeta = String(format: "anim-%02d", indice)
+        if let urls = Bundle.main.urls(forResourcesWithExtension: "png",
+                                       subdirectory: "Stickers/\(carpeta)") {
+            frames = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .compactMap { UIImage(contentsOfFile: $0.path) }
+        }
+        if frames.isEmpty,
+           let urls = Bundle.main.urls(forResourcesWithExtension: "png",
+                                       subdirectory: carpeta) {
+            frames = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .compactMap { UIImage(contentsOfFile: $0.path) }
+        }
+        if frames.isEmpty,
+           let urls = Bundle.main.urls(forResourcesWithExtension: "png",
+                                       subdirectory: nil) {
+            frames = urls.filter { $0.path.contains(carpeta) }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .compactMap { UIImage(contentsOfFile: $0.path) }
+        }
+        cacheFrames[indice] = frames
+        return frames
+    }
+
+    // Imagen a dibujar ahora: frame animado si toca, si no el fijo.
+    func imagenStickerAhora(_ indice: Int, tiempo: Double) -> UIImage? {
+        if animarStickers, let fps = Self.stickersAnimados[indice] {
+            let frames = framesSticker(indice)
+            if !frames.isEmpty {
+                let i = Int(tiempo * fps) % frames.count
+                return frames[max(0, i)]
+            }
+        }
+        return imagenSticker(indice)
+    }
+
     func ponerSticker(_ indice: Int) {
-        if stickerIndice == indice { stickerIndice = nil; return }
-        stickerIndice = indice
-        stickerX = 0.5; stickerY = 0.42; stickerEscala = 1.0
+        // Cascada suave para que varios no caigan exactamente encima
+        let n = Double(stickersPuestos.count % 5)
+        var nuevo = StickerPuesto(indice: indice)
+        nuevo.x = min(0.85, 0.5 + (n - 1) * 0.07)
+        nuevo.y = min(0.8, 0.42 + (n - 1) * 0.05)
+        stickersPuestos.append(nuevo)
+        stickerSeleccionado = nuevo.id
     }
-    func quitarSticker() { stickerIndice = nil }
-    func moverStickerA(x: Double, y: Double) {
-        stickerX = min(0.95, max(0.05, x))
-        stickerY = min(0.95, max(0.05, y))
+    func quitarSticker(id: UUID) {
+        stickersPuestos.removeAll { $0.id == id }
+        if stickerSeleccionado == id {
+            stickerSeleccionado = stickersPuestos.last?.id
+        }
     }
-    func escalarSticker(_ factor: Double) {
-        stickerEscala = min(2.6, max(0.35, stickerEscala * factor))
+    func quitarStickerSeleccionado() {
+        if let id = stickerSeleccionado { quitarSticker(id: id) }
+    }
+    func quitarTodosStickers() {
+        stickersPuestos = []
+        stickerSeleccionado = nil
+    }
+    func moverSticker(id: UUID, x: Double, y: Double) {
+        guard let i = stickersPuestos.firstIndex(where: { $0.id == id }) else { return }
+        // Libre por todo el programa: puede cruzar de una mitad a otra
+        stickersPuestos[i].x = min(0.98, max(0.02, x))
+        stickersPuestos[i].y = min(0.98, max(0.02, y))
+        stickerSeleccionado = id
+    }
+    func escalarSticker(id: UUID, factor: Double) {
+        guard let i = stickersPuestos.firstIndex(where: { $0.id == id }) else { return }
+        stickersPuestos[i].escala = min(3.2, max(0.25, stickersPuestos[i].escala * factor))
+        stickerSeleccionado = id
+    }
+    func escalarStickerSeleccionado(_ factor: Double) {
+        if let id = stickerSeleccionado { escalarSticker(id: id, factor: factor) }
     }
     private var historialOnda: [MuestraOnda] = []
     private var ultimaMuestraOnda = Date.distantPast
@@ -532,9 +612,14 @@ final class RealizadorModelo: ObservableObject {
             beatValidoHasta: beatValidoHasta, introInicio: introInicio,
             rotuloDesde: rotuloDesde, grabando: grabando, espejos: espejos,
             historialOnda: historialOnda, ondaRekordbox: ondaRekordbox,
-            sticker: stickerIndice.flatMap { imagenSticker($0) },
-            stickerX: stickerX, stickerY: stickerY,
-            stickerEscala: stickerEscala)
+            stickers: stickersPuestos.compactMap { sp in
+                imagenStickerAhora(sp.indice,
+                                   tiempo: Date().timeIntervalSince1970)
+                    .map { (img: $0, x: sp.x, y: sp.y, escala: sp.escala,
+                            fase: sp.fase,
+                            animado: Self.stickersAnimados[sp.indice] != nil) }
+            },
+            animarStickers: animarStickers)
         colaComponer.async { [weak self] in
             guard let self else { return }
             let resultado = self.dibujarPrograma(estado)
@@ -563,8 +648,10 @@ final class RealizadorModelo: ObservableObject {
         beatPeriodo: Double, beatValidoHasta: Date,
         introInicio: Date?, rotuloDesde: Date, grabando: Bool,
         espejos: [String: Bool], historialOnda: [MuestraOnda],
-        ondaRekordbox: Bool, sticker: UIImage?, stickerX: Double,
-        stickerY: Double, stickerEscala: Double)
+        ondaRekordbox: Bool,
+        stickers: [(img: UIImage, x: Double, y: Double, escala: Double,
+                    fase: Double, animado: Bool)],
+        animarStickers: Bool)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
         // Lienzo: en Partida lo manda el selector; grabando, el formato fijado al empezar
@@ -1058,20 +1145,46 @@ final class RealizadorModelo: ObservableObject {
                 }
             }
 
-            // Sticker de Jose sobre el programa: se ve y queda grabado
-            if let sticker = e.sticker {
-                let anchoSticker = W * 0.38 * CGFloat(e.stickerEscala)
-                let altoSticker = anchoSticker * sticker.size.height
-                    / max(1, sticker.size.width)
-                let rectSticker = CGRect(
-                    x: CGFloat(e.stickerX) * W - anchoSticker / 2,
-                    y: CGFloat(e.stickerY) * H - altoSticker / 2,
-                    width: anchoSticker, height: altoSticker)
-                c.saveGState()
-                c.setShadow(offset: CGSize(width: 0, height: 4 * S), blur: 10 * S,
-                            color: UIColor.black.withAlphaComponent(0.4).cgColor)
-                sticker.draw(in: rectSticker)
-                c.restoreGState()
+            // Stickers de Jose sobre el programa: se ven y quedan grabados.
+            // Tamano proporcional a UNA pantalla: en Partida manda la celda
+            // de cada camara, no todo el lienzo, igual que en Solo.
+            if !e.stickers.isEmpty {
+                let nCeldas = e.layout == "Partida"
+                    ? max(1, 1 + cgOtras.count) : 1
+                let celdaW = (e.layout == "Partida" && horizontal)
+                    ? W / CGFloat(nCeldas) : W
+                let celdaH = (e.layout == "Partida" && !horizontal)
+                    ? H / CGFloat(nCeldas) : H
+                let baseSticker = 0.38 * min(celdaW, celdaH)
+                let t = ahora.timeIntervalSince1970
+                for sp in e.stickers {
+                    var anchoSticker = baseSticker * CGFloat(sp.escala)
+                    var centroX = CGFloat(sp.x) * W
+                    var centroY = CGFloat(sp.y) * H
+                    var giro: CGFloat = 0
+                    if e.animarStickers && !sp.animado {
+                        // Balanceo suave de los fijos: giro leve, pulso y
+                        // sube-y-baja, con fase propia para que no vayan
+                        // todos a la vez. Sin marear.
+                        let w = 2 * Double.pi / 2.6
+                        giro = CGFloat(sin(t * w + sp.fase)) * 0.055
+                        anchoSticker *= 1 + CGFloat(sin(t * w * 1.0 + sp.fase)) * 0.03
+                        centroY += CGFloat(sin(t * w + sp.fase)) * 6 * S
+                        centroX += CGFloat(cos(t * w * 0.5 + sp.fase)) * 3 * S
+                    }
+                    let altoSticker = anchoSticker * sp.img.size.height
+                        / max(1, sp.img.size.width)
+                    let rectSticker = CGRect(
+                        x: -anchoSticker / 2, y: -altoSticker / 2,
+                        width: anchoSticker, height: altoSticker)
+                    c.saveGState()
+                    c.translateBy(x: centroX, y: centroY)
+                    if giro != 0 { c.rotate(by: giro) }
+                    c.setShadow(offset: CGSize(width: 0, height: 4 * S), blur: 10 * S,
+                                color: UIColor.black.withAlphaComponent(0.4).cgColor)
+                    sp.img.draw(in: rectSticker)
+                    c.restoreGState()
+                }
             }
         }
     }
@@ -1193,31 +1306,70 @@ struct RealizadorView: View {
                 Image(uiImage: img).resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if m.stickerIndice != nil {
+            if !m.stickersPuestos.isEmpty {
                 GeometryReader { geo in
-                    Color.clear.contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 2)
-                            .onChanged { valor in
-                                let aspecto = (m.programaImagen?.size.width ?? 720)
-                                    / max(1, m.programaImagen?.size.height ?? 1280)
-                                let anchoVista = min(geo.size.width,
-                                                     geo.size.height * aspecto)
-                                let altoVista = anchoVista / aspecto
-                                let origenX = (geo.size.width - anchoVista) / 2
-                                let origenY = (geo.size.height - altoVista) / 2
-                                m.moverStickerA(
-                                    x: Double((valor.location.x - origenX)
-                                              / max(1, anchoVista)),
-                                    y: Double((valor.location.y - origenY)
-                                              / max(1, altoVista)))
-                            })
-                        .simultaneousGesture(MagnificationGesture()
-                            .onChanged { valor in
-                                let factor = valor / max(0.01, ultimaMagnificacion)
-                                ultimaMagnificacion = valor
-                                m.escalarSticker(Double(factor))
-                            }
-                            .onEnded { _ in ultimaMagnificacion = 1 })
+                    let aspecto = (m.programaImagen?.size.width ?? 720)
+                        / max(1, m.programaImagen?.size.height ?? 1280)
+                    let anchoVista = min(geo.size.width,
+                                         geo.size.height * aspecto)
+                    let altoVista = anchoVista / aspecto
+                    let origenX = (geo.size.width - anchoVista) / 2
+                    let origenY = (geo.size.height - altoVista) / 2
+                    // Mismo tamano que en el compositor: proporcional a
+                    // una pantalla (celda en Partida), no a todo el lienzo
+                    let lienzoW = m.programaImagen?.size.width ?? 720
+                    let lienzoH = m.programaImagen?.size.height ?? 1280
+                    let horizontal = lienzoW > lienzoH
+                    let nCeldas = m.layout == "Partida"
+                        ? max(1, min(3, m.imagenes.count)) : 1
+                    let celdaW = (m.layout == "Partida" && horizontal)
+                        ? lienzoW / CGFloat(nCeldas) : lienzoW
+                    let celdaH = (m.layout == "Partida" && !horizontal)
+                        ? lienzoH / CGFloat(nCeldas) : lienzoH
+                    let baseSticker = 0.38 * min(celdaW, celdaH)
+                    ZStack {
+                        ForEach(m.stickersPuestos) { sp in
+                            let img = m.imagenSticker(sp.indice)
+                            let anchoPx = baseSticker * CGFloat(sp.escala)
+                            let altoPx = anchoPx * (img?.size.height ?? 1)
+                                / max(1, img?.size.width ?? 1)
+                            let wVista = anchoPx / lienzoW * anchoVista
+                            let hVista = altoPx / lienzoH * altoVista
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color.white.opacity(0.001))
+                                .overlay(RoundedRectangle(cornerRadius: 10)
+                                    .stroke(m.stickerSeleccionado == sp.id
+                                            ? doradoViper : Color.clear,
+                                            style: StrokeStyle(lineWidth: 1.5,
+                                                               dash: [6, 5])))
+                                .frame(width: max(44, wVista),
+                                       height: max(44, hVista))
+                                .position(x: origenX + CGFloat(sp.x) * anchoVista,
+                                          y: origenY + CGFloat(sp.y) * altoVista)
+                                .gesture(DragGesture(minimumDistance: 2,
+                                        coordinateSpace: .named("programaViper"))
+                                    .onChanged { valor in
+                                        m.moverSticker(
+                                            id: sp.id,
+                                            x: Double((valor.location.x - origenX)
+                                                      / max(1, anchoVista)),
+                                            y: Double((valor.location.y - origenY)
+                                                      / max(1, altoVista)))
+                                    })
+                                .simultaneousGesture(TapGesture(count: 2)
+                                    .onEnded { m.quitarSticker(id: sp.id) })
+                                .simultaneousGesture(MagnificationGesture()
+                                    .onChanged { valor in
+                                        let factor = valor
+                                            / max(0.01, ultimaMagnificacion)
+                                        ultimaMagnificacion = valor
+                                        m.escalarSticker(id: sp.id,
+                                                         factor: Double(factor))
+                                    }
+                                    .onEnded { _ in ultimaMagnificacion = 1 })
+                                .onTapGesture { m.stickerSeleccionado = sp.id }
+                        }
+                    }
                 }
             }
             HStack(spacing: 8) {
@@ -1248,19 +1400,19 @@ struct RealizadorView: View {
                 }
             }
             .padding(12)
-            if m.stickerIndice != nil {
+            if m.stickerSeleccionado != nil {
                 HStack(spacing: 8) {
-                    Button { m.escalarSticker(0.85) } label: {
+                    Button { m.escalarStickerSeleccionado(0.85) } label: {
                         Image(systemName: "minus").font(.headline).negrita()
                             .padding(10).background(.black.opacity(0.6))
                             .foregroundStyle(.white).clipShape(Circle())
                     }
-                    Button { m.escalarSticker(1.18) } label: {
+                    Button { m.escalarStickerSeleccionado(1.18) } label: {
                         Image(systemName: "plus").font(.headline).negrita()
                             .padding(10).background(.black.opacity(0.6))
                             .foregroundStyle(.white).clipShape(Circle())
                     }
-                    Button { m.quitarSticker() } label: {
+                    Button { m.quitarStickerSeleccionado() } label: {
                         Image(systemName: "xmark").font(.headline).negrita()
                             .padding(10).background(Color.red.opacity(0.85))
                             .foregroundStyle(.white).clipShape(Circle())
@@ -1271,6 +1423,7 @@ struct RealizadorView: View {
                 .padding(12)
             }
         }
+        .coordinateSpace(name: "programaViper")
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16)
             .stroke(Color.red, lineWidth: 2.5))
@@ -1335,42 +1488,73 @@ struct RealizadorView: View {
     private var rejillaStickers: some View {
         NavigationView {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 12)],
-                          spacing: 12) {
-                    ForEach(1...27, id: \.self) { indice in
-                        Button {
-                            m.ponerSticker(indice)
-                            verStickers = false
-                        } label: {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 14)
-                                    .fill(m.stickerIndice == indice
-                                          ? doradoViper.opacity(0.35)
-                                          : Color.white.opacity(0.08))
-                                if let img = m.imagenSticker(indice) {
-                                    Image(uiImage: img).resizable()
-                                        .scaledToFit().padding(6)
+                VStack(spacing: 14) {
+                    Text("Toca para añadir. Puedes poner varios; cada uno se mueve arrastrando, se cierra con doble clic y se agranda con pellizco o +/−.")
+                        .font(.subheadline).foregroundStyle(.gray)
+                        .multilineTextAlignment(.center)
+                    Toggle(isOn: $m.animarStickers) {
+                        Label("Animar stickers", systemImage: "wand.and.stars")
+                            .font(.headline).foregroundStyle(.white)
+                    }
+                    .tint(doradoViper)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Color.white.opacity(0.08)).cornerRadius(12)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 12)],
+                              spacing: 12) {
+                        ForEach(1...27, id: \.self) { indice in
+                            let puestos = m.stickersPuestos
+                                .filter { $0.indice == indice }.count
+                            Button {
+                                m.ponerSticker(indice)
+                            } label: {
+                                ZStack(alignment: .topTrailing) {
+                                    RoundedRectangle(cornerRadius: 14)
+                                        .fill(puestos > 0
+                                              ? doradoViper.opacity(0.35)
+                                              : Color.white.opacity(0.08))
+                                    if let img = m.imagenSticker(indice) {
+                                        Image(uiImage: img).resizable()
+                                            .scaledToFit().padding(6)
+                                    }
+                                    if puestos > 0 {
+                                        Text("\(puestos)")
+                                            .font(.caption).negrita()
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(doradoViper)
+                                            .foregroundStyle(.black)
+                                            .clipShape(Capsule()).padding(6)
+                                    }
+                                    if RealizadorModelo.stickersAnimados[indice] != nil {
+                                        Image(systemName: "play.circle.fill")
+                                            .foregroundStyle(doradoViper)
+                                            .frame(maxWidth: .infinity,
+                                                   maxHeight: .infinity,
+                                                   alignment: .bottomLeading)
+                                            .padding(6)
+                                    }
                                 }
+                                .frame(height: 104)
                             }
-                            .frame(height: 104)
                         }
+                    }
+                    if !m.stickersPuestos.isEmpty {
+                        Button(role: .destructive) {
+                            m.quitarTodosStickers()
+                        } label: {
+                            Label("Quitar todos (\(m.stickersPuestos.count))",
+                                  systemImage: "trash.fill")
+                                .font(.headline)
+                        }
+                        .padding(.bottom, 20)
                     }
                 }
                 .padding(16)
-                if m.stickerIndice != nil {
-                    Button(role: .destructive) {
-                        m.quitarSticker(); verStickers = false
-                    } label: {
-                        Label("Quitar sticker", systemImage: "trash.fill")
-                            .font(.headline)
-                    }
-                    .padding(.bottom, 20)
-                }
             }
             .background(fondo.ignoresSafeArea())
             .navigationTitle("Stickers")
             .toolbar {
-                Button("Cerrar") { verStickers = false }
+                Button("Hecho") { verStickers = false }
             }
         }
         .preferredColorScheme(.dark)
@@ -1447,7 +1631,8 @@ struct RealizadorView: View {
                     chip("Espectro", icono: "chart.bar.fill", activo: m.espectroVisible) { m.espectroVisible.toggle() }
                     chip("Onda RB", icono: "waveform", activo: m.ondaRekordbox) { m.ondaRekordbox.toggle() }
                     chip("Empuje", icono: "video.fill", activo: m.empujeActivo) { m.empujeActivo.toggle() }
-                    chip("Stickers", icono: "face.smiling.fill", activo: m.stickerIndice != nil) { verStickers = true }
+                    chip("Stickers", icono: "face.smiling.fill", activo: !m.stickersPuestos.isEmpty) { verStickers = true }
+                    chip("Animar", icono: "wand.and.stars", activo: m.animarStickers) { m.animarStickers.toggle() }
                     chip("Zoom −", icono: "minus.magnifyingglass", activo: false) {
                         m.zoomNivel = max(1.0, m.zoomNivel - 0.15)
                     }
