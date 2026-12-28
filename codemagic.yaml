@@ -1,0 +1,25 @@
+workflows:
+  multicam-ipa:
+    name: MultiCam Viper33 IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Instalar XcodeGen
+        script: brew install xcodegen
+      - name: Generar proyecto
+        script: xcodegen generate
+      - name: Compilar sin firmar
+        script: |
+          xcodebuild -project MultiCamViper33.xcodeproj -scheme MultiCamViper33 \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Empaquetar IPA
+        script: |
+          rm -rf Payload MultiCamViper33.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/MultiCamViper33.app Payload/
+          zip -r MultiCamViper33.ipa Payload
+    artifacts:
+      - MultiCamViper33.ipa
