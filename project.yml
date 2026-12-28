@@ -25,3 +25,11 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
+        # Mac Catalyst: el Mac de Jose es macOS 12.7.6 Intel. Catalyst
+        # deriva su macOS mínimo del target iOS (17 -> macOS 14, no
+        # arrancaría); solo para Catalyst se baja a iOS 15 (= macOS 12).
+        # La app iPhone/iPad sigue en iOS 17.
+        SUPPORTS_MACCATALYST: YES
+        DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
+        "IPHONEOS_DEPLOYMENT_TARGET[sdk=macosx*]": "15.0"
+        MACOSX_DEPLOYMENT_TARGET: "12.0"
