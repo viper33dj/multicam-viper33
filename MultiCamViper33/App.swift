@@ -11,22 +11,56 @@ struct MultiCamApp: App {
     var body: some Scene { WindowGroup { ContentView() } }
 }
 
+func cargarLogoViper() -> UIImage? {
+    if let ruta = Bundle.main.path(forResource: "logo-viper33", ofType: "png") {
+        return UIImage(contentsOfFile: ruta)
+    }
+    return UIImage(named: "logo-viper33")
+}
+
+let doradoViper = Color(red: 0.85, green: 0.65, blue: 0.25)
+
 struct ContentView: View {
     @State private var rol: String? = nil
     var body: some View {
         if rol == "camara" { CamaraView { rol = nil } }
         else if rol == "realizador" { RealizadorView { rol = nil } }
         else {
-            VStack(spacing: 24) {
-                Text("🎬 MultiCam Viper33").font(.largeTitle).bold()
-                Text("Estudio de grabación de Jose").foregroundStyle(.secondary)
-                Button("📷 Soy una cámara (iPhone)") { rol = "camara" }
-                    .font(.title2).padding().frame(maxWidth: .infinity)
-                    .background(Color.orange).foregroundStyle(.white).cornerRadius(14)
-                Button("🎛️ Soy el realizador (iPad)") { rol = "realizador" }
-                    .font(.title2).padding().frame(maxWidth: .infinity)
-                    .background(Color.purple).foregroundStyle(.white).cornerRadius(14)
-            }.padding()
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.05, green: 0.05, blue: 0.07),
+                                        Color(red: 0.10, green: 0.08, blue: 0.04)],
+                               startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+                VStack(spacing: 22) {
+                    if let logo = cargarLogoViper() {
+                        Image(uiImage: logo).resizable().scaledToFit()
+                            .frame(maxWidth: 340)
+                    }
+                    Text("MULTICAM")
+                        .font(.system(size: 30, weight: .bold, design: .rounded))
+                        .tracking(8).foregroundStyle(.white)
+                    Text("Estudio de grabación de Jose")
+                        .font(.subheadline).foregroundStyle(.gray)
+                    Spacer().frame(height: 8)
+                    Button { rol = "camara" } label: {
+                        Label("Soy una cámara", systemImage: "video.fill")
+                            .font(.title3).bold().frame(maxWidth: 420)
+                            .padding(.vertical, 16)
+                    }
+                    .background(Color.white.opacity(0.10))
+                    .foregroundStyle(.white).cornerRadius(16)
+                    .overlay(RoundedRectangle(cornerRadius: 16)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1))
+                    Button { rol = "realizador" } label: {
+                        Label("Soy el realizador", systemImage: "slider.horizontal.3")
+                            .font(.title3).bold().frame(maxWidth: 420)
+                            .padding(.vertical, 16)
+                    }
+                    .background(doradoViper)
+                    .foregroundStyle(.black).cornerRadius(16)
+                }.padding(28)
+            }
+            .preferredColorScheme(.dark)
         }
     }
 }
@@ -81,12 +115,7 @@ final class RealizadorModelo: ObservableObject {
     private var rotuloDesde = Date()
     private var espectro: [Float] = Array(repeating: 0, count: 24)
     private var ultimoBeat = Date.distantPast
-    private lazy var logo: UIImage? = {
-        if let ruta = Bundle.main.path(forResource: "logo-viper33", ofType: "jpg") {
-            return UIImage(contentsOfFile: ruta)
-        }
-        return UIImage(named: "logo-viper33")
-    }()
+    private lazy var logo: UIImage? = cargarLogoViper()
 
     func arrancar() {
         UIApplication.shared.isIdleTimerDisabled = true
@@ -237,7 +266,10 @@ final class RealizadorModelo: ObservableObject {
             }
         } else {
             mensaje = nil
-            grabador.arrancar { [weak self] ok in
+            let img = programa.flatMap { imagenes[$0] }
+            let horizontal = (img?.size.width ?? 720) > (img?.size.height ?? 1280)
+            grabador.arrancar(ancho: horizontal ? 1280 : 720,
+                              alto: horizontal ? 720 : 1280) { [weak self] ok in
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if ok {
@@ -347,7 +379,10 @@ final class RealizadorModelo: ObservableObject {
         introInicio: Date?, rotuloDesde: Date, grabando: Bool)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
-        let W: CGFloat = 720, H: CGFloat = 1280
+        let horizontal = e.destino.size.width > e.destino.size.height
+        let W: CGFloat = horizontal ? 1280 : 720
+        let H: CGFloat = horizontal ? 720 : 1280
+        let S = min(W, H) / 720   // escala para overlays en ambos formatos
         let ahora = Date()
         let dorado = UIColor(red: 0.85, green: 0.65, blue: 0.25, alpha: 1)
         guard let cgDestino = imagenFiltrada(e.clave, e.destino, e.nDestino) else {
@@ -415,21 +450,21 @@ final class RealizadorModelo: ObservableObject {
                                        alfa: (p - 0.75) / 0.25) }
                 let alfaLogo = p < 0.15 ? p / 0.15 : (p > 0.75 ? 1 - (p - 0.75) / 0.25 : 1)
                 if let logo {
-                    let lado = 560 * (0.92 + 0.08 * p)
+                    let ancho = min(W * 0.82, 760 * S) * (0.92 + 0.08 * p)
+                    let alto = ancho * logo.size.height / max(1, logo.size.width)
                     c.saveGState()
                     c.setAlpha(alfaLogo)
-                    c.setBlendMode(.screen)
-                    logo.draw(in: CGRect(x: (W - lado) / 2, y: (H - lado) / 2 - 60,
-                                         width: lado, height: lado))
+                    logo.draw(in: CGRect(x: (W - ancho) / 2, y: (H - alto) / 2 - 50 * S,
+                                         width: ancho, height: alto))
                     c.restoreGState()
                 }
                 let texto = "MULTICAM" as NSString
                 let attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.systemFont(ofSize: 44, weight: .bold),
+                    .font: UIFont.systemFont(ofSize: 44 * S, weight: .bold),
                     .foregroundColor: dorado.withAlphaComponent(alfaLogo),
                     .kern: 12]
                 let ts = texto.size(withAttributes: attrs)
-                texto.draw(at: CGPoint(x: (W - ts.width) / 2, y: H / 2 + 260),
+                texto.draw(at: CGPoint(x: (W - ts.width) / 2, y: H / 2 + 240 * S),
                            withAttributes: attrs)
                 return
             }
@@ -482,11 +517,11 @@ final class RealizadorModelo: ObservableObject {
                     if let logo {
                         c.saveGState()
                         c.clip(to: banda)
-                        c.setBlendMode(.screen)
-                        let lado: CGFloat = 620
-                        logo.draw(in: CGRect(x: bx + (W - lado) / 2,
-                                             y: (H - lado) / 2,
-                                             width: lado, height: lado))
+                        let ancho = min(W * 0.84, 820 * S)
+                        let alto = ancho * logo.size.height / max(1, logo.size.width)
+                        logo.draw(in: CGRect(x: bx + (W - ancho) / 2,
+                                             y: (H - alto) / 2,
+                                             width: ancho, height: alto))
                         c.restoreGState()
                     }
                 default:
@@ -494,16 +529,28 @@ final class RealizadorModelo: ObservableObject {
                 }
             } else if e.layout == "PiP", let otra = cgOtra {
                 dibujar(cgDestino, en: completo, zoom: zoom)
-                let pip = CGRect(x: W - 216 - 24, y: H - 384 - 210, width: 216, height: 384)
+                let otraHorizontal = otra.width > otra.height
+                let pw: CGFloat = otraHorizontal ? 384 * S : 216 * S
+                let ph: CGFloat = otraHorizontal ? 216 * S : 384 * S
+                let pip = CGRect(x: W - pw - 24 * S, y: H - ph - 200 * S,
+                                 width: pw, height: ph)
                 dorado.setFill()
                 c.fill(pip.insetBy(dx: -4, dy: -4))
                 dibujar(otra, en: pip)
             } else if e.layout == "Partida", let otra = cgOtra {
-                dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W, height: H / 2),
-                        zoom: zoom)
-                dibujar(otra, en: CGRect(x: 0, y: H / 2, width: W, height: H / 2))
-                dorado.setFill()
-                c.fill(CGRect(x: 0, y: H / 2 - 3, width: W, height: 6))
+                if horizontal {
+                    dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W / 2, height: H),
+                            zoom: zoom)
+                    dibujar(otra, en: CGRect(x: W / 2, y: 0, width: W / 2, height: H))
+                    dorado.setFill()
+                    c.fill(CGRect(x: W / 2 - 3, y: 0, width: 6, height: H))
+                } else {
+                    dibujar(cgDestino, en: CGRect(x: 0, y: 0, width: W, height: H / 2),
+                            zoom: zoom)
+                    dibujar(otra, en: CGRect(x: 0, y: H / 2, width: W, height: H / 2))
+                    dorado.setFill()
+                    c.fill(CGRect(x: 0, y: H / 2 - 3, width: W, height: 6))
+                }
             } else {
                 dibujar(cgDestino, en: completo, zoom: zoom)
             }
@@ -514,45 +561,50 @@ final class RealizadorModelo: ObservableObject {
                 c.fill(completo)
             }
 
-            // Logo en esquina (screen: el negro del logo desaparece)
+            // Logo transparente en esquina, integrado sin caja
             if e.logoVisible, let logo {
+                let ancho = 190 * S
+                let alto = ancho * logo.size.height / max(1, logo.size.width)
                 c.saveGState()
-                c.setAlpha(0.92)
-                c.setBlendMode(.screen)
-                logo.draw(in: CGRect(x: W - 170, y: 26, width: 150, height: 150))
+                c.setAlpha(0.95)
+                c.setShadow(offset: CGSize(width: 0, height: 2), blur: 6,
+                            color: UIColor.black.withAlphaComponent(0.45).cgColor)
+                logo.draw(in: CGRect(x: W - ancho - 24 * S, y: 20 * S,
+                                     width: ancho, height: alto))
                 c.restoreGState()
             }
 
             // Rótulo inferior animado
-            var baseEspectro = H - 26
+            var baseEspectro = H - 26 * S
             if e.rotuloVisible {
                 let p = min(1, max(0, ahora.timeIntervalSince(e.rotuloDesde) / 0.5))
                 let suave = 1 - pow(1 - p, 3)
                 let x = -W * CGFloat(1 - suave)
-                let y = H - 178
-                UIColor.black.withAlphaComponent(0.55).setFill()
-                c.fill(CGRect(x: x, y: y, width: W, height: 118))
+                let altoRotulo = 118 * S
+                let y = H - altoRotulo - 60 * S
+                UIColor.black.withAlphaComponent(0.45).setFill()
+                c.fill(CGRect(x: x, y: y, width: W, height: altoRotulo))
                 dorado.setFill()
-                c.fill(CGRect(x: x, y: y, width: 10, height: 118))
+                c.fill(CGRect(x: x, y: y, width: 10 * S, height: altoRotulo))
                 let titulo = (e.titulo.isEmpty ? "VIPER33" : e.titulo) as NSString
-                titulo.draw(at: CGPoint(x: x + 34, y: y + 14), withAttributes: [
-                    .font: UIFont.systemFont(ofSize: 40, weight: .bold),
+                titulo.draw(at: CGPoint(x: x + 34 * S, y: y + 14 * S), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 40 * S, weight: .bold),
                     .foregroundColor: UIColor.white])
                 ("Elegancia en la cabina. Emoción en la pista." as NSString)
-                    .draw(at: CGPoint(x: x + 34, y: y + 68), withAttributes: [
-                        .font: UIFont.systemFont(ofSize: 25, weight: .medium),
+                    .draw(at: CGPoint(x: x + 34 * S, y: y + 68 * S), withAttributes: [
+                        .font: UIFont.systemFont(ofSize: 25 * S, weight: .medium),
                         .foregroundColor: dorado])
-                baseEspectro = y - 16
+                baseEspectro = y - 16 * S
             }
 
             // Espectro abajo
             if e.espectroVisible {
                 let n = e.espectro.count
-                let ancho = (W - 48) / CGFloat(n)
+                let ancho = (W - 48 * S) / CGFloat(n)
                 for i in 0..<n {
                     let v = CGFloat(min(1, e.espectro[i]))
-                    let h = max(3, v * 110)
-                    let rect = CGRect(x: 24 + CGFloat(i) * ancho + 1,
+                    let h = max(3, v * 110 * S)
+                    let rect = CGRect(x: 24 * S + CGFloat(i) * ancho + 1,
                                       y: baseEspectro - h,
                                       width: ancho - 2, height: h)
                     (i % 4 == 0 ? UIColor.white : dorado)
@@ -564,168 +616,275 @@ final class RealizadorModelo: ObservableObject {
     }
 }
 
-// MARK: - Vista del realizador
+// MARK: - Vista del realizador (interfaz tipo app de realización profesional)
 
 struct RealizadorView: View {
     var volver: () -> Void
     @StateObject private var m = RealizadorModelo()
+    private let fondo = Color(red: 0.07, green: 0.07, blue: 0.09)
+    private let tarjeta = Color(red: 0.13, green: 0.13, blue: 0.16)
+
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .topLeading) {
-                Color.black.ignoresSafeArea()
+            ZStack {
+                fondo.ignoresSafeArea()
                 if m.imagenes.isEmpty {
-                    VStack(spacing: 16) {
-                        Text("🎛️ Realizador").font(.largeTitle).bold().foregroundStyle(.white)
-                        Text(m.nombres.isEmpty
-                             ? "Buscando cámaras en tu wifi…"
-                             : "Cámara encontrada, conectando…")
-                            .foregroundStyle(.gray)
-                        Text("Abre la app en los iPhones, elige «Soy una cámara» y ten todos en el mismo wifi.")
-                            .multilineTextAlignment(.center).foregroundStyle(.gray)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    esperando
                 } else {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 10) {
+                        cabecera
                         if geo.size.width > geo.size.height {
-                            HStack(spacing: 6) {
+                            HStack(alignment: .top, spacing: 10) {
                                 programaView
-                                VStack(spacing: 6) { previas }
-                                    .frame(width: geo.size.width * 0.28)
+                                VStack(spacing: 10) {
+                                    Text("CÁMARAS")
+                                        .font(.caption).bold().tracking(2)
+                                        .foregroundStyle(.gray)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    previas
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(width: geo.size.width * 0.24)
                             }
                         } else {
                             programaView
-                            HStack(spacing: 6) { previas }
-                                .frame(height: geo.size.height * 0.20)
+                            HStack(spacing: 10) { previas }
+                                .frame(height: geo.size.height * 0.17)
                         }
-                        panelEfectos
-                        barraGrabacion
-                    }.padding(6)
+                        consola
+                    }
+                    .padding(12)
                 }
-                Button("← Volver") { m.parar(); volver() }
-                    .padding(10).background(.black.opacity(0.6))
-                    .foregroundStyle(.white).cornerRadius(10).padding(12)
             }
         }
+        .preferredColorScheme(.dark)
         .onAppear { m.arrancar() }
         .onDisappear { m.parar() }
     }
 
+    private var esperando: some View {
+        VStack(spacing: 18) {
+            if let logo = cargarLogoViper() {
+                Image(uiImage: logo).resizable().scaledToFit().frame(maxWidth: 300)
+            }
+            ProgressView().tint(doradoViper)
+            Text(m.nombres.isEmpty ? "Buscando cámaras en tu wifi…"
+                                   : "Cámara encontrada, conectando…")
+                .font(.headline).foregroundStyle(.white)
+            Text("Abre la app en los iPhones, elige «Soy una cámara»\ny ten todos en el mismo wifi.")
+                .multilineTextAlignment(.center).foregroundStyle(.gray)
+            Button("← Volver") { m.parar(); volver() }
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                .background(tarjeta).foregroundStyle(.white).cornerRadius(12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private var cabecera: some View {
+        HStack(spacing: 12) {
+            Button { m.parar(); volver() } label: {
+                Image(systemName: "chevron.left").font(.headline)
+                    .padding(10).background(tarjeta).cornerRadius(10)
+            }
+            .foregroundStyle(.white)
+            if let logo = cargarLogoViper() {
+                Image(uiImage: logo).resizable().scaledToFit().frame(height: 34)
+            }
+            Text("MULTICAM")
+                .font(.system(size: 17, weight: .bold, design: .rounded))
+                .tracking(3).foregroundStyle(.white)
+            Spacer()
+            if m.bpm > 0 {
+                Label("\(m.bpm) BPM", systemImage: "metronome.fill")
+                    .font(.subheadline).bold()
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(tarjeta).foregroundStyle(doradoViper).cornerRadius(20)
+            }
+            if m.grabando {
+                HStack(spacing: 6) {
+                    Circle().fill(.red).frame(width: 10, height: 10)
+                    Text(String(format: "%02d:%02d",
+                                m.segundosGrabacion / 60, m.segundosGrabacion % 60))
+                        .font(.subheadline).bold().monospacedDigit()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Color.red.opacity(0.18)).foregroundStyle(.red)
+                .cornerRadius(20)
+            }
+        }
+    }
+
     @ViewBuilder private var programaView: some View {
         ZStack(alignment: .bottomLeading) {
+            Color.black
             if let img = m.programaImagen {
                 Image(uiImage: img).resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.red, lineWidth: 3))
             }
-            HStack {
+            HStack(spacing: 8) {
+                Text("PROGRAMA")
+                    .font(.caption).bold().tracking(1.5)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.red).foregroundStyle(.white).cornerRadius(7)
                 if let clave = m.programa {
-                    Text("🔴 PROGRAMA · \(m.nombres[clave] ?? clave)")
-                        .font(.headline).padding(8)
-                        .background(.black.opacity(0.6)).foregroundStyle(.white).cornerRadius(8)
-                    Button("🔄 Girar cámara") { m.girar(nombre: clave) }
-                        .font(.headline).padding(8).background(Color.orange)
-                        .foregroundStyle(.white).cornerRadius(8)
+                    Text(m.nombres[clave] ?? clave)
+                        .font(.subheadline).bold()
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(.black.opacity(0.55)).foregroundStyle(.white)
+                        .cornerRadius(7)
+                    Button { m.girar(nombre: clave) } label: {
+                        Label("Girar", systemImage: "arrow.triangle.2.circlepath.camera")
+                            .font(.subheadline).bold()
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(.black.opacity(0.55))
+                            .foregroundStyle(.white).cornerRadius(7)
+                    }
                 }
-                if m.bpm > 0 {
-                    Text("🥁 \(m.bpm) BPM")
-                        .font(.headline).padding(8)
-                        .background(.black.opacity(0.6)).foregroundStyle(.yellow).cornerRadius(8)
-                }
-            }.padding(10)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .padding(12)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16)
+            .stroke(Color.red, lineWidth: 2.5))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder private var previas: some View {
         ForEach(m.imagenes.keys.sorted(), id: \.self) { clave in
+            let enPrograma = clave == m.programa
             ZStack(alignment: .bottomLeading) {
+                Color.black
                 if let img = m.imagenes[clave] {
                     Image(uiImage: img).resizable().scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .overlay(RoundedRectangle(cornerRadius: 10)
-                            .stroke(clave == m.programa ? Color.red : Color.gray,
-                                    lineWidth: clave == m.programa ? 3 : 1))
                 }
-                Text("📷 \(m.nombres[clave] ?? clave)")
-                    .font(.subheadline).padding(6)
-                    .background(.black.opacity(0.6)).foregroundStyle(.white).cornerRadius(8)
-                    .padding(8)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(enPrograma ? Color.red : Color.green)
+                        .frame(width: 8, height: 8)
+                    Text(m.nombres[clave] ?? clave)
+                        .font(.caption).bold().lineLimit(1)
+                    Text(imgEsHorizontal(clave) ? "16:9" : "9:16")
+                        .font(.caption2).foregroundStyle(.gray)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(.black.opacity(0.6)).foregroundStyle(.white)
+                .cornerRadius(7).padding(8)
             }
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .stroke(enPrograma ? Color.red : Color.white.opacity(0.22),
+                        lineWidth: enPrograma ? 2.5 : 1))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onTapGesture { m.cambiarPrograma(clave) }
+            .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) {
+                m.cambiarPrograma(clave) } }
         }
     }
 
-    private func chip(_ texto: String, activo: Bool, accion: @escaping () -> Void) -> some View {
-        Button(texto, action: accion)
-            .font(.headline).padding(.horizontal, 14).padding(.vertical, 10)
-            .background(activo ? Color.orange : Color.gray.opacity(0.35))
-            .foregroundStyle(.white).cornerRadius(10)
+    private func imgEsHorizontal(_ clave: String) -> Bool {
+        guard let img = m.imagenes[clave] else { return false }
+        return img.size.width > img.size.height
     }
 
-    @ViewBuilder private var panelEfectos: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func chip(_ texto: String, icono: String, activo: Bool,
+                      accion: @escaping () -> Void) -> some View {
+        Button(action: accion) {
+            Label(texto, systemImage: icono)
+                .font(.subheadline).bold()
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(activo ? doradoViper : Color.white.opacity(0.08))
+                .foregroundStyle(activo ? Color.black : Color.white)
+                .cornerRadius(11)
+        }
+    }
+
+    private func grupo(_ titulo: String) -> some View {
+        Text(titulo).font(.caption2).bold().tracking(1.5).foregroundStyle(.gray)
+    }
+
+    @ViewBuilder private var consola: some View {
+        VStack(alignment: .leading, spacing: 9) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    Text("Transición").foregroundStyle(.gray).font(.subheadline)
-                    ForEach(["Corte", "Fundido", "Barrido", "Zoom", "Flash", "Glitch", "Stinger"],
-                            id: \.self) { t in
-                        chip(t, activo: m.transicionTipo == t) { m.transicionTipo = t }
-                    }
+                    grupo("TRANSICIÓN")
+                    chip("Corte", icono: "scissors", activo: m.transicionTipo == "Corte") { m.transicionTipo = "Corte" }
+                    chip("Fundido", icono: "circle.lefthalf.filled", activo: m.transicionTipo == "Fundido") { m.transicionTipo = "Fundido" }
+                    chip("Barrido", icono: "arrow.right.to.line", activo: m.transicionTipo == "Barrido") { m.transicionTipo = "Barrido" }
+                    chip("Zoom", icono: "plus.magnifyingglass", activo: m.transicionTipo == "Zoom") { m.transicionTipo = "Zoom" }
+                    chip("Flash", icono: "bolt.fill", activo: m.transicionTipo == "Flash") { m.transicionTipo = "Flash" }
+                    chip("Glitch", icono: "waveform.path", activo: m.transicionTipo == "Glitch") { m.transicionTipo = "Glitch" }
+                    chip("Stinger", icono: "sparkles", activo: m.transicionTipo == "Stinger") { m.transicionTipo = "Stinger" }
                 }
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    Text("Vista").foregroundStyle(.gray).font(.subheadline)
-                    ForEach(["Solo", "PiP", "Partida"], id: \.self) { t in
-                        chip(t, activo: m.layout == t) { m.layout = t }
-                    }
-                    Text("Filtro").foregroundStyle(.gray).font(.subheadline)
-                    ForEach(["Natural", "Neón", "Dorado", "B/N"], id: \.self) { t in
-                        chip(t, activo: m.filtro == t) { m.filtro = t }
-                    }
+                    grupo("VISTA")
+                    chip("Solo", icono: "rectangle.fill", activo: m.layout == "Solo") { m.layout = "Solo" }
+                    chip("PiP", icono: "pip.fill", activo: m.layout == "PiP") { m.layout = "PiP" }
+                    chip("Partida", icono: "rectangle.split.2x1.fill", activo: m.layout == "Partida") { m.layout = "Partida" }
+                    grupo("FILTRO")
+                    chip("Natural", icono: "camera.fill", activo: m.filtro == "Natural") { m.filtro = "Natural" }
+                    chip("Neón", icono: "lightbulb.fill", activo: m.filtro == "Neón") { m.filtro = "Neón" }
+                    chip("Dorado", icono: "sun.max.fill", activo: m.filtro == "Dorado") { m.filtro = "Dorado" }
+                    chip("B/N", icono: "circle.righthalf.filled", activo: m.filtro == "B/N") { m.filtro = "B/N" }
                 }
             }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    chip("🏷️ Logo", activo: m.logoVisible) { m.logoVisible.toggle() }
-                    chip("📝 Rótulo", activo: m.rotuloVisible) {
+                    chip("Logo", icono: "seal.fill", activo: m.logoVisible) { m.logoVisible.toggle() }
+                    chip("Rótulo", icono: "textformat", activo: m.rotuloVisible) {
                         m.rotuloVisible.toggle(); m.rotuloCambiado()
                     }
-                    chip("⚡ Beat", activo: m.beatActivo) { m.beatActivo.toggle() }
-                    chip("📊 Espectro", activo: m.espectroVisible) { m.espectroVisible.toggle() }
-                    chip("🎥 Empuje", activo: m.empujeActivo) { m.empujeActivo.toggle() }
-                    chip("🔍 −", activo: false) {
+                    chip("Beat", icono: "bolt.heart.fill", activo: m.beatActivo) { m.beatActivo.toggle() }
+                    chip("Espectro", icono: "chart.bar.fill", activo: m.espectroVisible) { m.espectroVisible.toggle() }
+                    chip("Empuje", icono: "video.fill", activo: m.empujeActivo) { m.empujeActivo.toggle() }
+                    chip("Zoom −", icono: "minus.magnifyingglass", activo: false) {
                         m.zoomNivel = max(1.0, m.zoomNivel - 0.15)
                     }
-                    chip("🔍 +", activo: false) {
+                    chip("Zoom +", icono: "plus.magnifyingglass", activo: false) {
                         m.zoomNivel = min(2.2, m.zoomNivel + 0.15)
                     }
                     TextField("Título del tema", text: $m.tituloTema)
-                        .textFieldStyle(.roundedBorder).frame(width: 230)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Color.white.opacity(0.08))
+                        .foregroundStyle(.white).cornerRadius(11)
+                        .frame(width: 240)
                         .onSubmit { m.rotuloCambiado() }
                 }
             }
-        }
-    }
-
-    @ViewBuilder private var barraGrabacion: some View {
-        HStack(spacing: 16) {
-            Button(m.grabando ? "⏹ Parar" : "● Grabar sesión") { m.alternarGrabacion() }
-                .font(.title2).bold().padding(.horizontal, 28).padding(.vertical, 14)
-                .background(m.grabando ? Color.gray : Color.red)
-                .foregroundStyle(.white).cornerRadius(14)
-            if m.grabando {
-                Text(String(format: "🔴 %02d:%02d",
-                            m.segundosGrabacion / 60, m.segundosGrabacion % 60))
-                    .font(.title2).bold().foregroundStyle(.red)
+            Divider().overlay(Color.white.opacity(0.12))
+            HStack(spacing: 16) {
+                Button { m.alternarGrabacion() } label: {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle().stroke(Color.white.opacity(0.9), lineWidth: 3)
+                                .frame(width: 34, height: 34)
+                            if m.grabando {
+                                RoundedRectangle(cornerRadius: 4).fill(.white)
+                                    .frame(width: 15, height: 15)
+                            } else {
+                                Circle().fill(Color.red).frame(width: 24, height: 24)
+                            }
+                        }
+                        Text(m.grabando ? "Parar" : "Grabar sesión")
+                            .font(.headline).bold()
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    .background(m.grabando ? Color.red : Color.white.opacity(0.10))
+                    .foregroundStyle(.white).cornerRadius(16)
+                }
+                if let mensaje = m.mensaje {
+                    Text(mensaje).font(.subheadline).foregroundStyle(.white)
+                }
+                Spacer()
+                Text("Toca una cámara para ponerla en programa")
+                    .font(.caption).foregroundStyle(.gray)
             }
-            if let mensaje = m.mensaje {
-                Text(mensaje).foregroundStyle(.white)
-            }
-            Spacer()
-            Text("Toca una cámara para ponerla en programa")
-                .foregroundStyle(.gray).font(.subheadline)
         }
+        .padding(14)
+        .background(tarjeta)
+        .cornerRadius(18)
     }
 }
 
@@ -890,7 +1049,7 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
     }
 }
 
-// MARK: - Grabador: programa compuesto 9:16 + audio del monitor -> Fotos
+// MARK: - Grabador: programa compuesto (9:16 o 16:9) + audio del monitor -> Fotos
 
 final class Grabador {
     private var escritor: AVAssetWriter?
@@ -905,22 +1064,22 @@ final class Grabador {
     private let contextoCI = CIContext(options: [.useSoftwareRenderer: false])
     private(set) var grabando = false
 
-    func arrancar(fin: @escaping (Bool) -> Void) {
+    func arrancar(ancho: Int, alto: Int, fin: @escaping (Bool) -> Void) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { estado in
             guard estado == .authorized || estado == .limited else {
                 fin(false); return
             }
-            self.cola.async { fin(self.configurar()) }
+            self.cola.async { fin(self.configurar(ancho: ancho, alto: alto)) }
         }
     }
 
-    private func configurar() -> Bool {
+    private func configurar(ancho: Int, alto: Int) -> Bool {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("sesion-\(Int(Date().timeIntervalSince1970)).mp4")
         guard let esc = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return false }
         let ajustesVideo: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
-            AVVideoWidthKey: 720, AVVideoHeightKey: 1280,
+            AVVideoWidthKey: ancho, AVVideoHeightKey: alto,
             AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 4_000_000]
         ]
         let ev = AVAssetWriterInput(mediaType: .video, outputSettings: ajustesVideo)
@@ -929,8 +1088,8 @@ final class Grabador {
             assetWriterInput: ev,
             sourcePixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: 720,
-                kCVPixelBufferHeightKey as String: 1280])
+                kCVPixelBufferWidthKey as String: ancho,
+                kCVPixelBufferHeightKey as String: alto])
         let ajustesAudio: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 44100, AVNumberOfChannelsKey: 2,
@@ -1008,6 +1167,7 @@ final class Grabador {
 final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let sesion = AVCaptureSession()
     @Published var frontal = false
+    @Published var horizontal = false
     @Published var listo = false
     @Published var clientes = 0
     private var entrada: AVCaptureDeviceInput?
@@ -1110,8 +1270,23 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     private func ajustarConexion(_ salida: AVCaptureVideoDataOutput) {
         guard let con = salida.connection(with: .video) else { return }
-        if con.isVideoRotationAngleSupported(90) { con.videoRotationAngle = 90 }
+        let angulo: CGFloat = horizontal ? 0 : 90
+        if con.isVideoRotationAngleSupported(angulo) {
+            con.videoRotationAngle = angulo
+        }
         if con.isVideoMirroringSupported { con.isVideoMirrored = frontal }
+    }
+
+    func cambiarFormato(horizontal nuevo: Bool) {
+        guard nuevo != horizontal else { return }
+        horizontal = nuevo
+        colaCamara.async {
+            self.sesion.beginConfiguration()
+            if let salida = self.sesion.outputs.first as? AVCaptureVideoDataOutput {
+                self.ajustarConexion(salida)
+            }
+            self.sesion.commitConfiguration()
+        }
     }
 
     private func ponerCamara(frontal: Bool) {
@@ -1174,6 +1349,8 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
 struct VistaPrevia: UIViewRepresentable {
     let sesion: AVCaptureSession
+    var horizontal: Bool
+    var frontal: Bool
     func makeUIView(context: Context) -> UIView {
         let v = UIView(); v.backgroundColor = .black
         let capa = AVCaptureVideoPreviewLayer(session: sesion)
@@ -1183,7 +1360,16 @@ struct VistaPrevia: UIViewRepresentable {
         return v
     }
     func updateUIView(_ v: UIView, context: Context) {
-        v.layer.sublayers?.first?.frame = v.bounds
+        guard let capa = v.layer.sublayers?.first as? AVCaptureVideoPreviewLayer
+        else { return }
+        capa.frame = v.bounds
+        if let con = capa.connection {
+            let angulo: CGFloat = horizontal ? 0 : 90
+            if con.isVideoRotationAngleSupported(angulo) {
+                con.videoRotationAngle = angulo
+            }
+            if con.isVideoMirroringSupported { con.isVideoMirrored = frontal }
+        }
     }
 }
 
@@ -1192,29 +1378,66 @@ struct CamaraView: View {
     @StateObject private var m = CamaraModelo()
     var body: some View {
         ZStack(alignment: .bottom) {
-            VistaPrevia(sesion: m.sesion).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
+            VistaPrevia(sesion: m.sesion, horizontal: m.horizontal, frontal: m.frontal)
+                .ignoresSafeArea()
             VStack(spacing: 12) {
-                Text(estado)
-                    .padding(8).background(.black.opacity(0.6)).foregroundStyle(.white).cornerRadius(10)
-                HStack(spacing: 12) {
-                    Button("← Volver") { m.parar(); volver() }
-                        .font(.title3).padding().background(Color.gray)
-                        .foregroundStyle(.white).cornerRadius(14)
-                    Button("🔄 Delante / detrás") { m.girar() }
-                        .font(.title3).padding().background(Color.orange)
-                        .foregroundStyle(.white).cornerRadius(14)
+                HStack(spacing: 8) {
+                    Circle().fill(m.clientes > 0 ? Color.red : Color.gray)
+                        .frame(width: 10, height: 10)
+                    Text(estado).font(.subheadline).bold()
                 }
-            }.padding(.bottom, 30)
+                .padding(.horizontal, 14).padding(.vertical, 9)
+                .background(.black.opacity(0.6)).foregroundStyle(.white)
+                .cornerRadius(20)
+                HStack(spacing: 10) {
+                    botonFormato("Vertical 9:16", icono: "rectangle.portrait.fill",
+                                 activo: !m.horizontal) { m.cambiarFormato(horizontal: false) }
+                    botonFormato("Horizontal 16:9", icono: "rectangle.fill",
+                                 activo: m.horizontal) { m.cambiarFormato(horizontal: true) }
+                }
+                HStack(spacing: 10) {
+                    Button { m.parar(); volver() } label: {
+                        Label("Volver", systemImage: "chevron.left")
+                            .font(.headline).padding(.horizontal, 18).padding(.vertical, 13)
+                            .background(.black.opacity(0.6)).foregroundStyle(.white)
+                            .cornerRadius(14)
+                    }
+                    Button { m.girar() } label: {
+                        Label("Delante / detrás",
+                              systemImage: "arrow.triangle.2.circlepath.camera")
+                            .font(.headline).padding(.horizontal, 18).padding(.vertical, 13)
+                            .background(doradoViper).foregroundStyle(.black)
+                            .cornerRadius(14)
+                    }
+                }
+            }
+            .padding(.bottom, 30)
+            .padding(.horizontal, 16)
         }
+        .preferredColorScheme(.dark)
         .onAppear { m.arrancar() }
         .onDisappear { m.parar() }
     }
+
+    private func botonFormato(_ texto: String, icono: String, activo: Bool,
+                              accion: @escaping () -> Void) -> some View {
+        Button(action: accion) {
+            Label(texto, systemImage: icono)
+                .font(.subheadline).bold()
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .background(activo ? doradoViper : Color.black.opacity(0.6))
+                .foregroundStyle(activo ? Color.black : Color.white)
+                .cornerRadius(14)
+        }
+    }
+
     private var estado: String {
         if !m.listo { return "Pidiendo permiso de cámara…" }
         let cual = m.frontal ? "delantera" : "trasera"
+        let formato = m.horizontal ? "horizontal 16:9" : "vertical 9:16"
         return m.clientes > 0
-            ? "🔴 Enviando al iPad · cámara \(cual)"
-            : "📷 Cámara \(cual) · esperando al iPad en el wifi…"
+            ? "Enviando al iPad · \(cual) · \(formato)"
+            : "Cámara \(cual) · \(formato) · esperando al iPad…"
     }
 }
-
