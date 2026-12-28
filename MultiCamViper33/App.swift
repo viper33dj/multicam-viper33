@@ -20,6 +20,25 @@ func cargarLogoViper() -> UIImage? {
 
 let doradoViper = Color(red: 0.85, green: 0.65, blue: 0.25)
 
+// videoRotationAngle es iOS 17; la versión Mac (Catalyst) baja a iOS 15
+// (= macOS 12, el Mac de Jose) y ahí se usa la orientación clásica.
+extension AVCaptureConnection {
+    func ponerAnguloVideo(_ angulo: CGFloat) {
+        if #available(iOS 17.0, *) {
+            if isVideoRotationAngleSupported(angulo) {
+                videoRotationAngle = angulo
+            }
+        } else if isVideoOrientationSupported {
+            switch angulo {
+            case 0: videoOrientation = .landscapeRight
+            case 180: videoOrientation = .landscapeLeft
+            case 270: videoOrientation = .portraitUpsideDown
+            default: videoOrientation = .portrait
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @State private var rol: String? = nil
     var body: some View {
@@ -1551,9 +1570,7 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     private func ajustarConexion(_ salida: AVCaptureVideoDataOutput) {
         guard let con = salida.connection(with: .video) else { return }
-        if con.isVideoRotationAngleSupported(anguloDerecho) {
-            con.videoRotationAngle = anguloDerecho
-        }
+        con.ponerAnguloVideo(anguloDerecho)
         // OJO: poner isVideoMirrored con automaticallyAdjustsVideoMirroring
         // activado (valor por defecto) lanza una excepción y cierra la app.
         // Pasaba al cambiar a la cámara delantera (en la trasera el espejo
@@ -1694,9 +1711,7 @@ struct VistaPrevia: UIViewRepresentable {
             case .landscapeRight: angulo = 0
             default: angulo = 90
             }
-            if con.isVideoRotationAngleSupported(angulo) {
-                con.videoRotationAngle = angulo
-            }
+            con.ponerAnguloVideo(angulo)
             // Igual que en la salida: sin desactivar el ajuste automático,
             // poner isVideoMirrored lanza una excepción y cierra la app.
             if con.isVideoMirroringSupported {
