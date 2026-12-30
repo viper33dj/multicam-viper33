@@ -143,6 +143,74 @@ final class RealizadorModelo: ObservableObject {
         didSet { UserDefaults.standard.set(destinoDirecto, forKey: "destinoDirecto") } }
     private let emisor = EmisorRTMP()
     private let controlRemoto = ControlRemotoRealizador()
+    // Fase A: confianza en cabina (semáforo, audio protegido, perfiles)
+    @Published var nivelAudioDB: Double = -60
+    @Published var picoAudioDB: Double = -60
+    @Published var clippingAudio = false
+    @Published var fuenteAudio = "Buscando entrada de audio…"
+    @Published var fuenteEsUSB = false
+    @Published var proteccionAudio: Bool =
+        UserDefaults.standard.object(forKey: "proteccionAudio") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(proteccionAudio, forKey: "proteccionAudio")
+            monitor.proteccionActiva = proteccionAudio
+        }
+    }
+    @Published var pruebaAudioEnCurso = false
+    @Published var segundosPruebaAudio = 0
+    @Published var resultadoPruebaAudio: String? = nil
+    @Published var pruebaAudioOK: Bool? = nil
+    @Published var momentos: [MomentoMarcado] = []
+    @Published var nombresPlano: [String: String] = {
+        if let datos = UserDefaults.standard.data(forKey: "nombresPlano"),
+           let guardados = try? JSONDecoder().decode(
+               [String: String].self, from: datos) { return guardados }
+        return [:]
+    }() {
+        didSet {
+            if let datos = try? JSONEncoder().encode(nombresPlano) {
+                UserDefaults.standard.set(datos, forKey: "nombresPlano")
+            }
+        }
+    }
+    @Published var espacioLibreGB: Double = 0
+    @Published var redWifiOK = false
+    @Published var redDescripcion = ""
+    @Published var ultimaImagenCamara: [String: Date] = [:]
+    @Published var autoBeatFrases: Int =
+        UserDefaults.standard.object(forKey: "autoBeatFrases") as? Int ?? 8 {
+        didSet { UserDefaults.standard.set(autoBeatFrases, forKey: "autoBeatFrases") }
+    }
+    @Published var fotoEncuadre: UIImage? = RealizadorModelo.cargarFotoEncuadre()
+    @Published var mostrarFotoEncuadre = false
+    private var grabacionPorDirecto = false
+    private var dropInicio: Date? = nil
+    private var temporizadorSemaforo: Timer?
+    private var monitorRed: NWPathMonitor?
+    private var pruebaPicoMax: Double = -60
+    private var pruebaSumaNivel: Double = 0
+    private var pruebaMuestras = 0
+    private var pruebaClips = 0
+    private var temporizadorPrueba: Timer?
+
+    static func urlFotoEncuadre() -> URL {
+        FileManager.default.urls(for: .documentDirectory,
+                                 in: .userDomainMask)[0]
+            .appendingPathComponent("encuadre-viper33.jpg")
+    }
+    static func cargarFotoEncuadre() -> UIImage? {
+        UIImage(contentsOfFile: urlFotoEncuadre().path)
+    }
+    func guardarFotoEncuadre() {
+        guard let img = programaImagen,
+              let datos = img.jpegData(compressionQuality: 0.85) else {
+            mensaje = "⚠️ Aún no hay imagen de programa"
+            return
+        }
+        try? datos.write(to: Self.urlFotoEncuadre())
+        fotoEncuadre = img
+        mensaje = "✅ Encuadre guardado para montar igual"
+    }
     // Efectos (fase 1)
     @Published var transicionTipo = "Stinger"
     @Published var layout = "Solo"
@@ -237,6 +305,26 @@ final class RealizadorModelo: ObservableObject {
         didSet {
             UserDefaults.standard.set(ajusteBeatMs, forKey: "ajusteBeatMs")
             monitor.ajusteSegundos = ajusteBeatMs / 1000
+        monitor.proteccionActiva = proteccionAudio
+        monitor.alNivelAudio = { [weak self] nivel, pico, clip, fuente, esUSB in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.nivelAudioDB = nivel
+                self.picoAudioDB = pico
+                self.clippingAudio = clip
+                self.fuenteAudio = fuente
+                self.fuenteEsUSB = esUSB
+                if self.pruebaAudioEnCurso {
+                    self.pruebaPicoMax = max(self.pruebaPicoMax, pico)
+                    if nivel > -55 {
+                        self.pruebaSumaNivel += nivel
+                        self.pruebaMuestras += 1
+                    }
+                    if clip { self.pruebaClips += 1 }
+                }
+            }
+        }
+        arrancarSemaforo()
         }
     }
     @Published var espectroVisible = true
@@ -437,7 +525,8 @@ final class RealizadorModelo: ObservableObject {
                 self.ultimoAnclaContada = ancla
                 // Corte automatico: solo en inicio de frase de 8 golpes
                 // (golpe fuerte) y con minimo de 4 s entre cortes
-                if self.corteAutomatico, self.contadorGolpes % 8 == 0,
+                if self.corteAutomatico,
+                   self.contadorGolpes % max(1, self.autoBeatFrases) == 0,
                    Date().timeIntervalSince(self.ultimoCorteAutomatico) > 4,
                    self.imagenes.count > 1, let actual = self.programa {
                     let claves = self.imagenes.keys.sorted()
@@ -512,6 +601,11 @@ final class RealizadorModelo: ObservableObject {
 
     func parar() {
         bucle?.invalidate(); bucle = nil
+        temporizadorSemaforo?.invalidate(); temporizadorSemaforo = nil
+        temporizadorPrueba?.invalidate(); temporizadorPrueba = nil
+        pruebaAudioEnCurso = false
+        monitorRed?.cancel(); monitorRed = nil
+        grabacionPorDirecto = false
         emisor.parar()
         enDirecto = false
         controlRemoto.parar()
@@ -633,6 +727,12 @@ final class RealizadorModelo: ObservableObject {
     }
 
     func alternarGrabacion() {
+        if grabando, enDirecto, grabacionPorDirecto {
+            // Directo + grabación local siempre: la local no se para
+            // sola mientras se emite; se para al parar el directo.
+            mensaje = "🔒 Grabación local protegida durante el directo"
+            return
+        }
         if grabando {
             grabando = false
             grabacionAncho = nil; grabacionAlto = nil
@@ -667,12 +767,125 @@ final class RealizadorModelo: ObservableObject {
         estadoDirecto = "Conectando con \(destinoDirecto)…"
         emisor.arrancar(urlServidor: urlServidor, clave: clave,
                         ancho: Int(dims.ancho), alto: Int(dims.alto))
+        // Directo + grabación local siempre a la vez: si la red o la
+        // plataforma cortan (copyright incluido), la sesión queda
+        // grabada en Fotos igualmente.
+        if !grabando, !enCuentaAtras {
+            grabacionPorDirecto = true
+            iniciarGrabacion()
+            mensaje = "⏺ Grabación local activada con el directo"
+        }
     }
 
     func pararDirecto() {
         emisor.parar()
         enDirecto = false
         estadoDirecto = "Directo terminado"
+        if grabacionPorDirecto {
+            grabacionPorDirecto = false
+            if grabando { alternarGrabacion() }
+        }
+    }
+
+    // MARK: Fase A — semáforo, prueba de audio, momentos y drop
+
+    private func arrancarSemaforo() {
+        actualizarSemaforo()
+        temporizadorSemaforo?.invalidate()
+        temporizadorSemaforo = Timer.scheduledTimer(
+            withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.actualizarSemaforo()
+        }
+        monitorRed?.cancel()
+        let monitor = NWPathMonitor()
+        monitorRed = monitor
+        monitor.pathUpdateHandler = { [weak self] camino in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.redWifiOK = camino.status == .satisfied
+                    && camino.usesInterfaceType(.wifi)
+                self.redDescripcion = camino.status == .satisfied
+                    ? (self.redWifiOK ? "Wifi conectado" : "Red sin wifi")
+                    : "Sin red"
+            }
+        }
+        monitor.start(queue: cola)
+    }
+
+    private func actualizarSemaforo() {
+        if let atributos = try? FileManager.default.attributesOfFileSystem(
+            forPath: NSHomeDirectory()),
+           let libre = atributos[.systemFreeSize] as? NSNumber {
+            espacioLibreGB = libre.doubleValue / 1_000_000_000
+        }
+        let fuente = monitor.fuenteActual()
+        if !pruebaAudioEnCurso {
+            fuenteAudio = fuente.0
+            fuenteEsUSB = fuente.1
+        }
+    }
+
+    func empezarPruebaAudio() {
+        guard !pruebaAudioEnCurso else { return }
+        pruebaAudioEnCurso = true
+        segundosPruebaAudio = 0
+        resultadoPruebaAudio = nil
+        pruebaAudioOK = nil
+        pruebaPicoMax = -60
+        pruebaSumaNivel = 0
+        pruebaMuestras = 0
+        pruebaClips = 0
+        temporizadorPrueba?.invalidate()
+        temporizadorPrueba = Timer.scheduledTimer(
+            withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.segundosPruebaAudio += 1
+            if self.segundosPruebaAudio >= 10 {
+                self.terminarPruebaAudio()
+            }
+        }
+    }
+
+    private func terminarPruebaAudio() {
+        temporizadorPrueba?.invalidate(); temporizadorPrueba = nil
+        pruebaAudioEnCurso = false
+        let fuente = monitor.fuenteActual()
+        fuenteAudio = fuente.0
+        fuenteEsUSB = fuente.1
+        let nivelMedio = pruebaMuestras > 0
+            ? pruebaSumaNivel / Double(pruebaMuestras) : -60
+        if !fuente.1 {
+            pruebaAudioOK = false
+            resultadoPruebaAudio = "❌ No entra por USB: se está usando \(fuente.0). Conecta la mesa por USB a este dispositivo y repite la prueba. Sin eso se graba el micro de sala."
+        } else if pruebaMuestras < 20 || pruebaPicoMax < -45 {
+            pruebaAudioOK = false
+            resultadoPruebaAudio = "❌ USB conectado (\(fuente.0)) pero casi sin señal: pico \(Int(pruebaPicoMax)) dB. Sube el volumen de salida de la mesa o revisa que el USB de la Opus Quad manda audio."
+        } else if pruebaClips > 0 || pruebaPicoMax > -1 {
+            pruebaAudioOK = false
+            resultadoPruebaAudio = "⚠️ Señal demasiado alta: pico \(Int(pruebaPicoMax)) dB y saturación. Baja un poco la salida de la mesa; el limitador protege, pero la mesa no debe llegar saturada."
+        } else if nivelMedio < -34 {
+            pruebaAudioOK = false
+            resultadoPruebaAudio = "⚠️ Señal baja: nivel medio \(Int(nivelMedio)) dB, pico \(Int(pruebaPicoMax)) dB. Sube la salida de la mesa hasta picos entre -12 y -6 dB."
+        } else {
+            pruebaAudioOK = true
+            resultadoPruebaAudio = "✅ Audio de mesa correcto por USB (\(fuente.0)): pico \(Int(pruebaPicoMax)) dB, nivel medio \(Int(nivelMedio)) dB, sin saturar. A grabar."
+        }
+    }
+
+    func marcarMomento() {
+        let plano = programa.map { nombrePlano($0) } ?? "—"
+        momentos.append(MomentoMarcado(
+            fecha: Date(),
+            segundosGrabacion: grabando ? segundosGrabacion : nil,
+            plano: plano))
+        mensaje = grabando
+            ? "⭐ Momento \(momentos.count) marcado en \(String(format: "%02d:%02d", segundosGrabacion / 60, segundosGrabacion % 60))"
+            : "⭐ Momento \(momentos.count) marcado (sin grabar)"
+    }
+
+    func lanzarDrop() {
+        dropInicio = Date()
+        mensaje = "💥 DROP"
     }
 
     // Ordenes del Apple Watch (via iPhone camara o directas)
@@ -698,6 +911,10 @@ final class RealizadorModelo: ObservableObject {
             mensaje = "Transición: \(transicionTipo)"
         case "GRABAR":
             alternarGrabacion()
+        case "MARCAR":
+            marcarMomento()
+        case "DROP":
+            lanzarDrop()
         default:
             break
         }
@@ -740,6 +957,7 @@ final class RealizadorModelo: ObservableObject {
                                             grados: self.rotacionManual(nombre: nombre))
                 DispatchQueue.main.async {
                     self.imagenes[nombre] = img
+                    self.ultimaImagenCamara[nombre] = Date()
                     self.contadores[nombre, default: 0] += 1
                     if self.programa == nil { self.programa = nombre }
                 }
@@ -840,7 +1058,8 @@ final class RealizadorModelo: ObservableObject {
             marcaVisible: marcaVisible, vuVisible: vuVisible,
             contadorBeatsVisible: contadorBeatsVisible,
             contadorGolpes: contadorGolpes,
-            cuentaAtrasInicio: enCuentaAtras ? cuentaAtrasInicio : nil)
+            cuentaAtrasInicio: enCuentaAtras ? cuentaAtrasInicio : nil,
+            dropInicio: dropInicio)
         colaComponer.async { [weak self] in
             guard let self else { return }
             let resultado = self.dibujarPrograma(estado)
@@ -878,7 +1097,7 @@ final class RealizadorModelo: ObservableObject {
         animarStickers: Bool, overlays: [String: OverlayPos],
         marcaVisible: Bool, vuVisible: Bool,
         contadorBeatsVisible: Bool, contadorGolpes: Int,
-        cuentaAtrasInicio: Date?)
+        cuentaAtrasInicio: Date?, dropInicio: Date?)
 
     private func dibujarPrograma(_ e: Estado) -> UIImage {
         // Lienzo segun formato elegido (Auto/9:16/16:9/1:1); grabando,
@@ -1619,6 +1838,19 @@ final class RealizadorModelo: ObservableObject {
                 }
             }
 
+            // DROP: fogonazo dorado breve sobre el programa (se graba)
+            if let inicioDrop = e.dropInicio {
+                let tDrop = ahora.timeIntervalSince(inicioDrop)
+                if tDrop >= 0, tDrop < 0.45 {
+                    let fuerza = sin(CGFloat(tDrop / 0.45) * .pi)
+                    UIColor.white.withAlphaComponent(0.55 * fuerza).setFill()
+                    c.fill(completo)
+                    dorado.withAlphaComponent(0.85 * fuerza).setStroke()
+                    c.setLineWidth(14 * S)
+                    c.stroke(completo.insetBy(dx: 7 * S, dy: 7 * S))
+                }
+            }
+
             // Cuenta atras 3-2-1 con logo, estilo DJ (antes de grabar)
             if let inicio = e.cuentaAtrasInicio {
                 let t = ahora.timeIntervalSince(inicio)
@@ -1679,6 +1911,11 @@ struct RealizadorView: View {
     @State private var verGrabaciones = false
     @State private var verStickers = false
     @State private var verDirecto = false
+    @State private var verTaller = false
+    @State private var sinDistracciones = false
+    @State private var verChecklist = false
+    @State private var verPruebaAudio = false
+    @State private var nombrePerfilNuevo = ""
     @State private var ultimaMagnificacion: CGFloat = 1
     private let fondo = Color(red: 0.07, green: 0.07, blue: 0.09)
     private let tarjeta = Color(red: 0.13, green: 0.13, blue: 0.16)
@@ -1686,18 +1923,31 @@ struct RealizadorView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                fondo.ignoresSafeArea()
+                (sinDistracciones ? Color.black : fondo).ignoresSafeArea()
                 if m.imagenes.isEmpty {
                     esperando
+                } else if sinDistracciones {
+                    // Modo sin distracciones: negro puro, programa y
+                    // solo la barra de cabina atenuada.
+                    VStack(spacing: 8) {
+                        HStack(spacing: 10) {
+                            programaView
+                            VStack(spacing: 8) { previas }
+                                .frame(width: geo.size.width * 0.18)
+                        }
+                        barraCabina.opacity(0.92)
+                    }
+                    .padding(10)
                 } else {
                     VStack(spacing: 10) {
                         cabecera
+                        SemaforoSesionView(m: m)
                         if geo.size.width > geo.size.height {
                             HStack(alignment: .top, spacing: 10) {
                                 programaView
                                 VStack(spacing: 10) {
-                                    Text("CÁMARAS")
-                                        .font(.caption).negrita().trackingViper(2)
+                                    Text("CÁMARAS · mantén pulsado para cambiar el plano")
+                                        .font(.caption).negrita().trackingViper(1.5)
                                         .foregroundStyle(.gray)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     previas
@@ -1710,8 +1960,11 @@ struct RealizadorView: View {
                             HStack(spacing: 10) { previas }
                                 .frame(height: geo.size.height * 0.17)
                         }
-                        consola
-                            .frame(maxHeight: geo.size.height * 0.46)
+                        barraCabina
+                        if verTaller {
+                            consola
+                                .frame(maxHeight: geo.size.height * 0.42)
+                        }
                     }
                     .padding(12)
                 }
@@ -1721,6 +1974,8 @@ struct RealizadorView: View {
         .sheet(isPresented: $verGrabaciones) { GrabacionesView() }
         .sheet(isPresented: $verStickers) { rejillaStickers }
         .sheet(isPresented: $verDirecto) { VistaDirecto(m: m) }
+        .sheet(isPresented: $verChecklist) { VistaChecklist(m: m) }
+        .sheet(isPresented: $verPruebaAudio) { VistaPruebaAudio(m: m) }
         .onAppear { m.arrancar() }
         .onDisappear { m.parar() }
     }
@@ -1747,6 +2002,110 @@ struct RealizadorView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(24)
+    }
+
+    // Nivel cabina: siempre visible, botones enormes para tocar sin
+    // mirar menús. El resto vive en el nivel taller.
+    private var barraCabina: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Button { m.alternarGrabacion() } label: {
+                    VStack(spacing: 3) {
+                        ZStack {
+                            Circle().stroke(Color.white, lineWidth: 3)
+                                .frame(width: 36, height: 36)
+                            if m.grabando {
+                                RoundedRectangle(cornerRadius: 4).fill(.white)
+                                    .frame(width: 16, height: 16)
+                            } else {
+                                Circle().fill(Color.red)
+                                    .frame(width: 25, height: 25)
+                            }
+                        }
+                        Text(m.grabando ? "PARAR" : (m.enCuentaAtras ? "CANCELAR" : "GRABAR"))
+                            .font(.headline).negrita().trackingViper(1)
+                        if m.grabando {
+                            Text(String(format: "%02d:%02d",
+                                        m.segundosGrabacion / 60,
+                                        m.segundosGrabacion % 60))
+                                .font(.caption).negrita().monospacedDigit()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 84)
+                    .background(m.grabando ? Color.red
+                                : Color.white.opacity(0.10))
+                    .foregroundStyle(.white).cornerRadius(18)
+                    .overlay(RoundedRectangle(cornerRadius: 18)
+                        .stroke(Color.red, lineWidth: 2))
+                }
+                botonCabina(m.enDirecto ? "EN DIRECTO" : "DIRECTO",
+                            icono: "antenna.radiowaves.left.and.right",
+                            activo: m.enDirecto, colorActivo: .red) {
+                    verDirecto = true
+                }
+                botonCabina("MARCAR\nMOMENTO \(m.momentos.count)",
+                            icono: "star.fill", activo: false) {
+                    m.marcarMomento()
+                }
+                botonCabina("DROP", icono: "burst.fill", activo: false) {
+                    m.lanzarDrop()
+                }
+                botonCabina(m.corteAutomatico ? "AUTO BEAT\nON" : "AUTO BEAT",
+                            icono: "bolt.horizontal.circle.fill",
+                            activo: m.corteAutomatico) {
+                    m.corteAutomatico.toggle()
+                    m.mensaje = m.corteAutomatico
+                        ? "🤖 Auto-cambio al compás activado"
+                        : "Auto-cambio apagado"
+                }
+                botonCabina("TALLER", icono: "slider.horizontal.3",
+                            activo: verTaller) {
+                    verTaller.toggle()
+                }
+                botonCabina(sinDistracciones ? "SALIR" : "NEGRO",
+                            icono: sinDistracciones
+                                ? "sun.max.fill" : "moon.fill",
+                            activo: sinDistracciones) {
+                    sinDistracciones.toggle()
+                    if sinDistracciones { verTaller = false }
+                }
+            }
+            HStack(spacing: 12) {
+                MedidorAudioCabina(m: m)
+                if let mensaje = m.mensaje {
+                    Text(mensaje).font(.subheadline).negrita()
+                        .foregroundStyle(.white).lineLimit(2)
+                        .frame(maxWidth: 340, alignment: .leading)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(tarjeta).cornerRadius(16)
+            .overlay(RoundedRectangle(cornerRadius: 16)
+                .stroke(m.clippingAudio ? Color.red
+                        : Color.white.opacity(0.10),
+                        lineWidth: m.clippingAudio ? 2 : 1))
+        }
+    }
+
+    private func botonCabina(_ texto: String, icono: String,
+                             activo: Bool,
+                             colorActivo: Color = doradoViper,
+                             accion: @escaping () -> Void) -> some View {
+        Button(action: accion) {
+            VStack(spacing: 5) {
+                Image(systemName: icono).font(.title2).negrita()
+                Text(texto).font(.headline).negrita().trackingViper(0.8)
+                    .multilineTextAlignment(.center).lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, minHeight: 84)
+            .background(activo ? colorActivo : Color.white.opacity(0.10))
+            .foregroundStyle(activo && colorActivo == doradoViper
+                             ? Color.black : Color.white)
+            .cornerRadius(18)
+            .overlay(RoundedRectangle(cornerRadius: 18)
+                .stroke(activo ? colorActivo : Color.white.opacity(0.16),
+                        lineWidth: 1.5))
+        }
     }
 
     private var cabecera: some View {
@@ -1803,6 +2162,21 @@ struct RealizadorView: View {
             if let img = m.programaImagen {
                 Image(uiImage: img).resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if m.mostrarFotoEncuadre, let foto = m.fotoEncuadre {
+                Image(uiImage: foto).resizable().scaledToFit()
+                    .opacity(0.38)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                Text("ENCUADRE GUARDADO")
+                    .font(.caption).negrita().trackingViper(1.5)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(doradoViper).foregroundStyle(.black)
+                    .cornerRadius(7)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .top)
+                    .padding(.top, 10)
+                    .allowsHitTesting(false)
             }
             if !m.stickersPuestos.isEmpty {
                 GeometryReader { geo in
@@ -1946,7 +2320,7 @@ struct RealizadorView: View {
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(Color.red).foregroundStyle(.white).cornerRadius(7)
                 if let clave = m.programa {
-                    Text(m.nombres[clave] ?? clave)
+                    Text("\(m.nombrePlano(clave)) · \(m.nombres[clave] ?? clave)")
                         .font(.subheadline).negrita()
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(.black.opacity(0.55)).foregroundStyle(.white)
@@ -2021,18 +2395,28 @@ struct RealizadorView: View {
                         .scaleEffect(x: (m.espejos[clave] ?? false) ? -1 : 1, y: 1)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     Circle()
                         .fill(enPrograma ? Color.red : Color.green)
-                        .frame(width: 8, height: 8)
-                    Text(m.nombres[clave] ?? clave)
-                        .font(.caption).negrita().lineLimit(1)
-                    Text(imgEsHorizontal(clave) ? "16:9" : "9:16")
-                        .font(.caption2).foregroundStyle(.gray)
+                        .frame(width: 11, height: 11)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(m.nombrePlano(clave))
+                            .font(.headline).negrita().trackingViper(1)
+                            .lineLimit(1)
+                        Text("\(m.nombres[clave] ?? clave) · \(imgEsHorizontal(clave) ? "16:9" : "9:16")")
+                            .font(.caption2).foregroundStyle(.gray)
+                            .lineLimit(1)
+                    }
+                    if enPrograma {
+                        Text("EN AIRE").font(.caption2).negrita()
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(Color.red).foregroundStyle(.white)
+                            .cornerRadius(6)
+                    }
                 }
-                .padding(.horizontal, 8).padding(.vertical, 5)
-                .background(.black.opacity(0.6)).foregroundStyle(.white)
-                .cornerRadius(7).padding(8)
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(.black.opacity(0.65)).foregroundStyle(.white)
+                .cornerRadius(9).padding(8)
             }
             .overlay(alignment: .topLeading) {
                 Button { m.alternarEspejo(nombre: clave) } label: {
@@ -2063,6 +2447,9 @@ struct RealizadorView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) {
                 m.cambiarPrograma(clave) } }
+            .onLongPressGesture(minimumDuration: 0.6) {
+                m.ciclarNombrePlano(clave)
+            }
         }
     }
 
@@ -2179,6 +2566,70 @@ struct RealizadorView: View {
     @ViewBuilder private var consola: some View {
         ScrollView(.vertical, showsIndicators: false) {
         VStack(alignment: .leading, spacing: 12) {
+            // Nivel taller · Fase A: confianza antes de la sesion
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    grupo("SESIÓN")
+                    chip("Checklist 30 s", icono: "list.bullet",
+                         activo: false) { verChecklist = true }
+                    chip("Prueba de audio 10 s", icono: "waveform",
+                         activo: m.pruebaAudioOK == true) {
+                        verPruebaAudio = true
+                    }
+                    chip("Audio protegido", icono: "shield.fill",
+                         activo: m.proteccionAudio) {
+                        m.proteccionAudio.toggle()
+                    }
+                    chip("Guardar encuadre", icono: "camera.viewfinder",
+                         activo: m.fotoEncuadre != nil) {
+                        m.guardarFotoEncuadre()
+                    }
+                    chip("Ver encuadre", icono: "rectangle.on.rectangle",
+                         activo: m.mostrarFotoEncuadre) {
+                        m.mostrarFotoEncuadre.toggle()
+                    }
+                    grupo("AUTO BEAT")
+                    chip("Cada 8", icono: "metronome.fill",
+                         activo: m.autoBeatFrases == 8) { m.autoBeatFrases = 8 }
+                    chip("Cada 16", icono: "metronome.fill",
+                         activo: m.autoBeatFrases == 16) { m.autoBeatFrases = 16 }
+                    chip("Cada 32", icono: "metronome.fill",
+                         activo: m.autoBeatFrases == 32) { m.autoBeatFrases = 32 }
+                    if !m.momentos.isEmpty {
+                        chip("Momentos: \(m.momentos.count)",
+                             icono: "star.fill", activo: true) {
+                            m.mensaje = "⭐ \(m.momentos.count) momentos marcados en esta sesión"
+                        }
+                        chip("Limpiar momentos", icono: "trash.fill",
+                             activo: false) { m.momentos = [] }
+                    }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    grupo("PERFILES")
+                    ForEach(m.perfiles) { perfil in
+                        chip(perfil.nombre, icono: "person.crop.rectangle.fill",
+                             activo: false) { m.aplicarPerfil(perfil) }
+                            .onLongPressGesture(minimumDuration: 0.7) {
+                                m.borrarPerfil(perfil)
+                                m.mensaje = "Perfil «\(perfil.nombre)» borrado"
+                            }
+                    }
+                    TextField("Nombre del perfil", text: $nombrePerfilNuevo)
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(Color.white.opacity(0.08))
+                        .foregroundStyle(.white).cornerRadius(11)
+                        .frame(width: 210)
+                    chip("Guardar perfil", icono: "square.and.arrow.down.fill",
+                         activo: false) {
+                        m.guardarPerfil(nombre: nombrePerfilNuevo)
+                        nombrePerfilNuevo = ""
+                    }
+                    Text("Mantén pulsado un perfil para borrarlo")
+                        .font(.caption).foregroundStyle(.gray)
+                }
+            }
             // Linea 1: transiciones de camara
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -2277,37 +2728,6 @@ struct RealizadorView: View {
             }
             Divider().overlay(Color.white.opacity(0.12))
             HStack(spacing: 16) {
-                Button { m.alternarGrabacion() } label: {
-                    HStack(spacing: 10) {
-                        ZStack {
-                            Circle().stroke(Color.white.opacity(0.9), lineWidth: 3)
-                                .frame(width: 34, height: 34)
-                            if m.grabando {
-                                RoundedRectangle(cornerRadius: 4).fill(.white)
-                                    .frame(width: 15, height: 15)
-                            } else {
-                                Circle().fill(Color.red).frame(width: 24, height: 24)
-                            }
-                        }
-                        Text(m.grabando ? "Parar" : (m.enCuentaAtras ? "Cancelar" : "Grabar sesión"))
-                            .font(.headline).negrita()
-                    }
-                    .padding(.horizontal, 20).padding(.vertical, 10)
-                    .background(m.grabando ? Color.red : Color.white.opacity(0.10))
-                    .foregroundStyle(.white).cornerRadius(16)
-                }
-                Button { verDirecto = true } label: {
-                    Label(m.enDirecto ? "EN DIRECTO" : "Directo a redes",
-                          systemImage: "antenna.radiowaves.left.and.right")
-                        .font(.headline).negrita()
-                        .padding(.horizontal, 18).padding(.vertical, 12)
-                        .background(m.enDirecto ? Color.red
-                                    : Color.white.opacity(0.10))
-                        .foregroundStyle(.white).cornerRadius(16)
-                        .overlay(RoundedRectangle(cornerRadius: 16)
-                            .stroke(m.enDirecto ? Color.red : doradoViper,
-                                    lineWidth: 1.5))
-                }
                 Button { verGrabaciones = true } label: {
                     Label("Ver grabaciones", systemImage: "play.rectangle.fill")
                         .font(.headline).negrita()
@@ -2373,6 +2793,7 @@ struct VistaDirecto: View {
     @State private var servidor = ""
     @State private var clave = ""
     @State private var aviso: String? = nil
+    @State private var copyrightEntendido = false
     private let fondo = Color(red: 0.07, green: 0.07, blue: 0.09)
     private let tarjeta = Color(red: 0.13, green: 0.13, blue: 0.16)
 
@@ -2407,6 +2828,7 @@ struct VistaDirecto: View {
                         ForEach(destinosDirecto, id: \.nombre) { d in
                             Button {
                                 m.destinoDirecto = d.nombre
+                                copyrightEntendido = false
                                 cargarDestino()
                             } label: {
                                 Label(d.nombre, systemImage: d.icono)
@@ -2446,6 +2868,40 @@ struct VistaDirecto: View {
                     Text("La clave se guarda solo en el llavero de este dispositivo. No la compartas: quien la tenga puede emitir en tu cuenta.")
                         .font(.caption).foregroundStyle(.gray)
                 }
+
+                // Aviso de copyright por destino + red de seguridad local
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Antes de emitir en \(destino.nombre)",
+                          systemImage: "exclamationmark.shield.fill")
+                        .font(.headline).negrita().foregroundStyle(.orange)
+                    Text(avisoCopyright)
+                        .font(.subheadline).foregroundStyle(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Label("Viper33 Live grabará también en local, siempre a la vez que el directo. Si la plataforma corta o silencia, tu sesión queda guardada en Fotos.",
+                          systemImage: "record.circle.fill")
+                        .font(.subheadline).foregroundStyle(.gray)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !m.enDirecto {
+                        Button { copyrightEntendido.toggle() } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: copyrightEntendido
+                                      ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(copyrightEntendido
+                                                     ? .green : .gray)
+                                Text("Entendido, emito bajo mi responsabilidad")
+                                    .font(.body).negrita()
+                                    .foregroundStyle(.white)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12)).cornerRadius(14)
+                .overlay(RoundedRectangle(cornerRadius: 14)
+                    .stroke(Color.orange.opacity(0.55), lineWidth: 1.2))
 
                 if let estado = m.estadoDirecto {
                     Label(estado, systemImage: m.enDirecto
@@ -2495,6 +2951,21 @@ struct VistaDirecto: View {
         .onAppear { cargarDestino() }
     }
 
+    private var avisoCopyright: String {
+        switch destino.nombre {
+        case "TikTok":
+            return "TikTok puede silenciar o cortar el directo si detecta música con copyright, aunque la pinches tú. No hay licencia DJ en TikTok."
+        case "Instagram":
+            return "Instagram puede silenciar o cortar el directo por copyright. Además, emitir con clave exige cuenta profesional pública con 1.000 seguidores o más."
+        case "Facebook":
+            return "Facebook puede silenciar, bloquear por países o cortar el directo si detecta música con copyright."
+        case "YouTube":
+            return "YouTube puede poner reclamaciones, silenciar tramos o cortar el directo por copyright. Revisa el estado en YouTube Studio durante la emisión."
+        default:
+            return "Comprueba que tu servidor o plataforma permite emitir la música que vas a pinchar; muchas cortan o silencian por copyright."
+        }
+    }
+
     private func cargarDestino() {
         servidor = UserDefaults.standard.string(
             forKey: "servidorDirecto-\(m.destinoDirecto)")
@@ -2512,6 +2983,10 @@ struct VistaDirecto: View {
         }
         guard !k.isEmpty else {
             aviso = "Falta la clave de emisión de \(destino.nombre)."
+            return
+        }
+        guard copyrightEntendido else {
+            aviso = "Marca «Entendido» en el aviso de copyright antes de emitir."
             return
         }
         aviso = nil
@@ -2548,7 +3023,14 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
     var alAnalizar: (([Float], Int, MuestraOnda) -> Void)?
     // ancla (golpe corregido + ajuste), periodo, válido hasta
     var alBeat: ((Date, Double, Date) -> Void)?
+    // nivel RMS dB, pico dB de entrada, saturando, fuente real, es USB
+    var alNivelAudio: ((Double, Double, Bool, String, Bool) -> Void)?
     var ajusteSegundos: Double = 0.08
+    // Fase A: audio protegido (limitador suave + ganancia prudente)
+    var proteccionActiva = true
+    private var gananciaAuto: Float = 1
+    private var ultimoNivelEmitido = Date.distantPast
+    private var saturandoHasta = Date.distantPast
     private var sesion = AVCaptureSession()
     private let cola = DispatchQueue(label: "monitor.audio")
     private let fftSetup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))
@@ -2573,6 +3055,42 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
         vDSP_hann_window(&ventana, 1024, Int32(vDSP_HANN_NORM))
     }
 
+    // Qué entrada está usando de verdad el realizador. La UI lo dice
+    // tal cual: si no es USB, no es la mesa aunque esté conectada.
+    func fuenteActual() -> (String, Bool) {
+        let sesionAV = AVAudioSession.sharedInstance()
+        if let entrada = sesionAV.currentRoute.inputs.first {
+            switch entrada.portType {
+            case .usbAudio:
+                return ("USB · \(entrada.portName)", true)
+            case .builtInMic:
+                if let usb = sesionAV.availableInputs?.first(
+                    where: { $0.portType == .usbAudio }) {
+                    return ("USB conectado pero no en uso · \(usb.portName)", false)
+                }
+                return ("Micrófono de este dispositivo", false)
+            case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
+                return ("Bluetooth · \(entrada.portName)", false)
+            case .headsetMic:
+                return ("Micro de auriculares · \(entrada.portName)", false)
+            default:
+                return (entrada.portName, false)
+            }
+        }
+        return ("Sin entrada de audio", false)
+    }
+
+    // Una fuente maestra bloqueada: si hay USB (la mesa), se fuerza esa
+    // entrada y se reafirma si la ruta cambia sola a mitad de sesión.
+    private func bloquearFuenteUSB() {
+        let sesionAV = AVAudioSession.sharedInstance()
+        guard let usb = sesionAV.availableInputs?.first(
+            where: { $0.portType == .usbAudio }) else { return }
+        if sesionAV.currentRoute.inputs.first?.portType != .usbAudio {
+            try? sesionAV.setPreferredInput(usb)
+        }
+    }
+
     func arrancar(fin: @escaping (Bool) -> Void) {
         AVCaptureDevice.requestAccess(for: .audio) { ok in
             guard ok else { fin(false); return }
@@ -2588,9 +3106,12 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
         try? sesionAV.setPreferredSampleRate(48000)
         try? sesionAV.setPreferredIOBufferDuration(0.005)
         try? sesionAV.setActive(true)
-        if let usb = sesionAV.availableInputs?.first(where: { $0.portType == .usbAudio }) {
-            try? sesionAV.setPreferredInput(usb)
-        }
+        bloquearFuenteUSB()
+        NotificationCenter.default.removeObserver(
+            self, name: AVAudioSession.routeChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(rutaCambiada),
+            name: AVAudioSession.routeChangeNotification, object: nil)
         sesion = AVCaptureSession()
         guard let micro = AVCaptureDevice.default(for: .audio),
               let entrada = try? AVCaptureDeviceInput(device: micro),
@@ -2604,15 +3125,113 @@ final class MonitorAudio: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
         return true
     }
 
+    @objc private func rutaCambiada() {
+        cola.async { self.bloquearFuenteUSB() }
+    }
+
     func parar() {
+        NotificationCenter.default.removeObserver(
+            self, name: AVAudioSession.routeChangeNotification, object: nil)
         cola.async { self.sesion.stopRunning() }
     }
 
     func captureOutput(_ output: AVCaptureOutput,
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        medirYProteger(sampleBuffer)
         alRecibirAudio?(sampleBuffer)
         analizar(sampleBuffer)
+    }
+
+    // Mide nivel/pico de entrada y, si la protección está activa,
+    // aplica ganancia automática prudente + limitador suave sobre el
+    // propio buffer que va a grabación y directo. El pico que se
+    // reporta es el de entrada: si la mesa llega saturada, se avisa
+    // aunque el limitador salve la grabación.
+    private func medirYProteger(_ buffer: CMSampleBuffer) {
+        guard let formato = CMSampleBufferGetFormatDescription(buffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
+                formato)?.pointee,
+              let bloque = CMSampleBufferGetDataBuffer(buffer) else { return }
+        var longitud = 0
+        var puntero: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(bloque, atOffset: 0,
+                                          lengthAtOffsetOut: nil,
+                                          totalLengthOut: &longitud,
+                                          dataPointerOut: &puntero) == noErr,
+              let puntero, longitud > 0,
+              CMBlockBufferIsRangeContiguous(bloque, atOffset: 0,
+                                             length: longitud) else { return }
+        let esFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        let bytesPorMuestra = esFloat ? 4 : 2
+        guard Int(asbd.mBitsPerChannel) == bytesPorMuestra * 8 else { return }
+        let total = longitud / bytesPorMuestra
+        guard total > 0 else { return }
+
+        // Ganancia automática lenta hacia RMS -20 dB, solo con música
+        // presente; nunca persigue silencios ni bombea en los breaks.
+        func gananciaPara(rms: Float) -> Float {
+            guard proteccionActiva, rms > 0.003 else { return gananciaAuto }
+            let objetivo: Float = 0.1   // -20 dBFS RMS
+            var deseada = objetivo / rms
+            deseada = min(4.0, max(0.25, deseada))
+            gananciaAuto += (deseada - gananciaAuto) * 0.02
+            return gananciaAuto
+        }
+        func limitar(_ x: Float, ganancia: Float) -> Float {
+            guard proteccionActiva else { return x }
+            let y = x * ganancia
+            let a = abs(y)
+            if a <= 0.8 { return y }
+            let suave = 0.8 + 0.18 * Float(tanh(Double((a - 0.8) / 0.18)))
+            return y < 0 ? -suave : suave
+        }
+
+        var sumaCuadrados: Double = 0
+        var pico: Float = 0
+        if esFloat {
+            puntero.withMemoryRebound(to: Float.self, capacity: total) { p in
+                for i in 0..<total {
+                    sumaCuadrados += Double(p[i] * p[i])
+                    pico = max(pico, abs(p[i]))
+                }
+                let rms = Float(sqrt(sumaCuadrados / Double(total)))
+                let g = gananciaPara(rms: rms)
+                if proteccionActiva {
+                    for i in 0..<total { p[i] = limitar(p[i], ganancia: g) }
+                }
+                emitirNivel(rms: rms, pico: pico)
+            }
+        } else {
+            puntero.withMemoryRebound(to: Int16.self, capacity: total) { p in
+                for i in 0..<total {
+                    let v = Float(p[i]) / 32768
+                    sumaCuadrados += Double(v * v)
+                    pico = max(pico, abs(v))
+                }
+                let rms = Float(sqrt(sumaCuadrados / Double(total)))
+                let g = gananciaPara(rms: rms)
+                if proteccionActiva {
+                    for i in 0..<total {
+                        let v = limitar(Float(p[i]) / 32768, ganancia: g)
+                        p[i] = Int16(max(-32768, min(32767, v * 32767)))
+                    }
+                }
+                emitirNivel(rms: rms, pico: pico)
+            }
+        }
+    }
+
+    private func emitirNivel(rms: Float, pico: Float) {
+        let ahora = Date()
+        if pico > 0.89 { saturandoHasta = ahora.addingTimeInterval(3) }
+        guard ahora.timeIntervalSince(ultimoNivelEmitido) > 0.1 else { return }
+        ultimoNivelEmitido = ahora
+        let nivelDB = rms > 0 ? 20 * log10(Double(rms)) : -60
+        let picoDB = pico > 0 ? 20 * log10(Double(pico)) : -60
+        let fuente = fuenteActual()
+        alNivelAudio?(max(-60, nivelDB), max(-60, picoDB),
+                      ahora < saturandoHasta, fuente.0, fuente.1)
     }
 
     private func analizar(_ buffer: CMSampleBuffer) {
