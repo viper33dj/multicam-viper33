@@ -7,6 +7,11 @@ targets:
     platform: iOS
     deploymentTarget: "17.0"
     sources: [MultiCamViper33]
+    dependencies:
+      # App del Apple Watch embebida: se instala sola en el reloj
+      # emparejado con el iPhone que lleve Viper33 Live.
+      - target: Viper33Watch
+        embed: true
     info:
       path: MultiCamViper33/Info.plist
       properties:
@@ -16,7 +21,7 @@ targets:
         NSPhotoLibraryAddUsageDescription: Guardar tus sesiones grabadas en Fotos
         NSPhotoLibraryUsageDescription: Ver y reproducir tus sesiones del álbum Viper33 Live
         NSLocalNetworkUsageDescription: Conectar cámaras y realizador en tu wifi
-        NSBonjourServices: [_multicam._tcp]
+        NSBonjourServices: [_multicam._tcp, _viper33ctl._tcp]
         UILaunchStoryboardName: ""
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
@@ -34,3 +39,21 @@ targets:
         DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
         "IPHONEOS_DEPLOYMENT_TARGET[sdk=macosx*]": "15.0"
         MACOSX_DEPLOYMENT_TARGET: "12.0"
+  Viper33Watch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources: [Viper33Watch]
+    info:
+      path: Viper33Watch/Info.plist
+      properties:
+        CFBundleDisplayName: Viper33 Live
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: es.viper33.multicam
+        WKRunsIndependentlyOfCompanionApp: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: es.viper33.multicam.watchkitapp
+        TARGETED_DEVICE_FAMILY: "4"
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES

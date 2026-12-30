@@ -69,8 +69,11 @@ struct ContentView: View {
                     Text("VIPER33 LIVE")
                         .font(.system(size: 28, weight: .bold, design: .rounded))
                         .trackingViper(4).foregroundStyle(.white)
-                    Text("Estudio de grabación de Jose")
+                    Text("Estudio multicámara para DJs")
                         .font(.subheadline).foregroundStyle(.gray)
+                    Text("Dos o tres iPhones como cámaras, tu mesa como sonido,\nlogo, beat y directo a redes. Sin suscripción.")
+                        .font(.subheadline).foregroundStyle(.gray)
+                        .multilineTextAlignment(.center)
                     Spacer().frame(height: 8)
                     Button { rol = "camara" } label: {
                         Label("Soy una cámara", systemImage: "video.fill")
@@ -132,6 +135,14 @@ final class RealizadorModelo: ObservableObject {
     @Published var segundosGrabacion = 0
     @Published var mensaje: String? = nil
     @Published var bpm = 0
+    // Directo a redes (RTMP) y control desde el reloj
+    @Published var enDirecto = false
+    @Published var estadoDirecto: String? = nil
+    @Published var destinoDirecto: String =
+        UserDefaults.standard.string(forKey: "destinoDirecto") ?? "TikTok" {
+        didSet { UserDefaults.standard.set(destinoDirecto, forKey: "destinoDirecto") } }
+    private let emisor = EmisorRTMP()
+    private let controlRemoto = ControlRemotoRealizador()
     // Efectos (fase 1)
     @Published var transicionTipo = "Stinger"
     @Published var layout = "Solo"
@@ -376,7 +387,24 @@ final class RealizadorModelo: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
         monitor.alRecibirAudio = { [weak self] buffer in
             self?.grabador.anadirAudio(buffer)
+            self?.emisor.anadirAudio(buffer)
         }
+        emisor.alCambiarEstado = { [weak self] texto, vivo in
+            DispatchQueue.main.async {
+                self?.estadoDirecto = texto
+                self?.enDirecto = vivo
+            }
+        }
+        controlRemoto.alRecibirOrden = { [weak self] orden in
+            self?.ejecutarOrden(orden)
+        }
+        controlRemoto.arrancar()
+        // Si el realizador es un iPhone emparejado con el reloj,
+        // las ordenes llegan directas por WatchConnectivity.
+        PuenteReloj.compartido.alRecibirOrden = { [weak self] orden in
+            self?.ejecutarOrden(orden)
+        }
+        PuenteReloj.compartido.activar()
         monitor.ajusteSegundos = ajusteBeatMs / 1000
         monitor.alAnalizar = { [weak self] espectro, bpm, muestra in
             guard let self else { return }
@@ -484,6 +512,9 @@ final class RealizadorModelo: ObservableObject {
 
     func parar() {
         bucle?.invalidate(); bucle = nil
+        emisor.parar()
+        enDirecto = false
+        controlRemoto.parar()
         monitor.parar()
         navegador?.cancel(); navegador = nil
         conexiones.values.forEach { $0.cancel() }
@@ -631,6 +662,47 @@ final class RealizadorModelo: ObservableObject {
         }
     }
 
+    func empezarDirecto(urlServidor: String, clave: String) {
+        let dims = dimensionesLienzo()
+        estadoDirecto = "Conectando con \(destinoDirecto)…"
+        emisor.arrancar(urlServidor: urlServidor, clave: clave,
+                        ancho: Int(dims.ancho), alto: Int(dims.alto))
+    }
+
+    func pararDirecto() {
+        emisor.parar()
+        enDirecto = false
+        estadoDirecto = "Directo terminado"
+    }
+
+    // Ordenes del Apple Watch (via iPhone camara o directas)
+    func ejecutarOrden(_ orden: String) {
+        let claves = imagenes.keys.sorted()
+        switch orden {
+        case "CAM1", "CAM2", "CAM3":
+            let i = Int(orden.suffix(1)).map { $0 - 1 } ?? 0
+            if claves.indices.contains(i) { cambiarPrograma(claves[i]) }
+        case "SIGUIENTE":
+            if let actual = programa, claves.count > 1,
+               let i = claves.firstIndex(of: actual) {
+                cambiarPrograma(claves[(i + 1) % claves.count])
+            }
+        case "TRANSICION":
+            let tipos = ["Stinger", "Vinilo", "Explosión", "Glitch",
+                         "Fundido", "Zoom", "Corte"]
+            if let i = tipos.firstIndex(of: transicionTipo) {
+                transicionTipo = tipos[(i + 1) % tipos.count]
+            } else {
+                transicionTipo = "Stinger"
+            }
+            mensaje = "Transición: \(transicionTipo)"
+        case "GRABAR":
+            alternarGrabacion()
+        default:
+            break
+        }
+    }
+
     private func iniciarGrabacion() {
         mensaje = nil
         let dims = dimensionesLienzo()
@@ -774,6 +846,9 @@ final class RealizadorModelo: ObservableObject {
             let resultado = self.dibujarPrograma(estado)
             if estado.grabando, let cg = resultado.cgImage {
                 self.grabador.anadirFrame(cgImage: cg)
+            }
+            if let cg = resultado.cgImage {
+                self.emisor.anadirFrame(cgImage: cg)
             }
             DispatchQueue.main.async {
                 self.programaImagen = resultado
@@ -1603,6 +1678,7 @@ struct RealizadorView: View {
     @StateObject private var m = RealizadorModelo()
     @State private var verGrabaciones = false
     @State private var verStickers = false
+    @State private var verDirecto = false
     @State private var ultimaMagnificacion: CGFloat = 1
     private let fondo = Color(red: 0.07, green: 0.07, blue: 0.09)
     private let tarjeta = Color(red: 0.13, green: 0.13, blue: 0.16)
@@ -1635,6 +1711,7 @@ struct RealizadorView: View {
                                 .frame(height: geo.size.height * 0.17)
                         }
                         consola
+                            .frame(maxHeight: geo.size.height * 0.46)
                     }
                     .padding(12)
                 }
@@ -1643,6 +1720,7 @@ struct RealizadorView: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $verGrabaciones) { GrabacionesView() }
         .sheet(isPresented: $verStickers) { rejillaStickers }
+        .sheet(isPresented: $verDirecto) { VistaDirecto(m: m) }
         .onAppear { m.arrancar() }
         .onDisappear { m.parar() }
     }
@@ -1685,6 +1763,20 @@ struct RealizadorView: View {
                 .font(.system(size: 16, weight: .bold, design: .rounded))
                 .trackingViper(2).foregroundStyle(.white)
             Spacer()
+            Label("\(m.imagenes.count) cámaras", systemImage: "video.fill")
+                .font(.subheadline).negrita()
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(tarjeta).foregroundStyle(.white).cornerRadius(20)
+            if m.enDirecto {
+                HStack(spacing: 6) {
+                    Circle().fill(.white).frame(width: 10, height: 10)
+                    Text("EN DIRECTO · \(m.destinoDirecto)")
+                        .font(.subheadline).negrita()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Color.red).foregroundStyle(.white)
+                .cornerRadius(20)
+            }
             if m.bpm > 0 {
                 Label("\(m.bpm) BPM", systemImage: "metronome.fill")
                     .font(.subheadline).negrita()
@@ -1914,7 +2006,8 @@ struct RealizadorView: View {
         .coordinateSpace(name: "programaViper")
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16)
-            .stroke(Color.red, lineWidth: 2.5))
+            .stroke(m.grabando || m.enDirecto ? Color.red : doradoViper,
+                    lineWidth: 2.5))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -2057,20 +2150,35 @@ struct RealizadorView: View {
                       accion: @escaping () -> Void) -> some View {
         Button(action: accion) {
             Label(texto, systemImage: icono)
-                .font(.subheadline).negrita()
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(activo ? doradoViper : Color.white.opacity(0.08))
+                .font(.headline).negrita()
+                .padding(.horizontal, 18)
+                .frame(minHeight: 54)
+                .background(activo
+                    ? AnyShapeStyle(LinearGradient(
+                        colors: [Color(red: 0.95, green: 0.78, blue: 0.38),
+                                 doradoViper],
+                        startPoint: .top, endPoint: .bottom))
+                    : AnyShapeStyle(Color.white.opacity(0.08)))
                 .foregroundStyle(activo ? Color.black : Color.white)
-                .cornerRadius(11)
+                .cornerRadius(14)
+                .overlay(RoundedRectangle(cornerRadius: 14)
+                    .stroke(activo ? doradoViper : Color.white.opacity(0.14),
+                            lineWidth: 1))
         }
     }
 
     private func grupo(_ titulo: String) -> some View {
-        Text(titulo).font(.caption2).negrita().trackingViper(1.5).foregroundStyle(.gray)
+        HStack(spacing: 8) {
+            Rectangle().fill(doradoViper).frame(width: 3, height: 16)
+            Text(titulo).font(.caption).negrita().trackingViper(1.5)
+                .foregroundStyle(doradoViper)
+        }
+        .padding(.trailing, 2)
     }
 
     @ViewBuilder private var consola: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        ScrollView(.vertical, showsIndicators: false) {
+        VStack(alignment: .leading, spacing: 12) {
             // Linea 1: transiciones de camara
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -2188,6 +2296,18 @@ struct RealizadorView: View {
                     .background(m.grabando ? Color.red : Color.white.opacity(0.10))
                     .foregroundStyle(.white).cornerRadius(16)
                 }
+                Button { verDirecto = true } label: {
+                    Label(m.enDirecto ? "EN DIRECTO" : "Directo a redes",
+                          systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.headline).negrita()
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .background(m.enDirecto ? Color.red
+                                    : Color.white.opacity(0.10))
+                        .foregroundStyle(.white).cornerRadius(16)
+                        .overlay(RoundedRectangle(cornerRadius: 16)
+                            .stroke(m.enDirecto ? Color.red : doradoViper,
+                                    lineWidth: 1.5))
+                }
                 Button { verGrabaciones = true } label: {
                     Label("Ver grabaciones", systemImage: "play.rectangle.fill")
                         .font(.headline).negrita()
@@ -2204,8 +2324,201 @@ struct RealizadorView: View {
             }
         }
         .padding(14)
+        }
         .background(tarjeta)
         .cornerRadius(18)
+        .overlay(RoundedRectangle(cornerRadius: 18)
+            .stroke(Color.white.opacity(0.10), lineWidth: 1))
+    }
+}
+
+
+// MARK: - Directo a redes: destinos RTMP con clave (TikTok, Facebook,
+// YouTube, Instagram y personalizado). La clave se guarda en el llavero
+// del dispositivo, nunca en la app ni en el repositorio.
+
+struct DestinoDirecto {
+    let nombre: String
+    let icono: String
+    let servidorPorDefecto: String
+    let nota: String
+}
+
+let destinosDirecto: [DestinoDirecto] = [
+    DestinoDirecto(
+        nombre: "TikTok", icono: "music.note",
+        servidorPorDefecto: "",
+        nota: "En el ordenador, TikTok LIVE Producer te da la URL del servidor y la clave de cada directo (clave nueva cada vez). TikTok solo da clave a algunas cuentas: si no te aparece, tu cuenta aún no tiene ese acceso. Formato vertical 9:16."),
+    DestinoDirecto(
+        nombre: "Facebook", icono: "f.circle.fill",
+        servidorPorDefecto: "rtmps://live-api-s.facebook.com:443/rtmp/",
+        nota: "La clave sale de Facebook Live Producer (facebook.com/live/producer), en «Software de streaming». Activa la clave persistente allí si no quieres copiarla cada vez."),
+    DestinoDirecto(
+        nombre: "YouTube", icono: "play.rectangle.fill",
+        servidorPorDefecto: "rtmp://a.rtmp.youtube.com/live2",
+        nota: "La clave está en YouTube Studio, «Emitir en directo». Puedes crear una clave reutilizable para no copiarla cada vez."),
+    DestinoDirecto(
+        nombre: "Instagram", icono: "camera.fill",
+        servidorPorDefecto: "",
+        nota: "Instagram solo deja emitir con clave a cuentas profesionales públicas con 1.000 seguidores o más, desde instagram.com (Crear → Directo, Live Producer): te da URL y clave para ese directo y hay que pulsar «Emitir» también allí. Sin esos requisitos, graba en vertical 9:16 y sube el vídeo."),
+    DestinoDirecto(
+        nombre: "Personal", icono: "antenna.radiowaves.left.and.right",
+        servidorPorDefecto: "",
+        nota: "Cualquier servidor RTMP o RTMPS: pega la URL del servidor y tu clave."),
+]
+
+struct VistaDirecto: View {
+    @ObservedObject var m: RealizadorModelo
+    @Environment(\.dismiss) private var cerrar
+    @State private var servidor = ""
+    @State private var clave = ""
+    @State private var aviso: String? = nil
+    private let fondo = Color(red: 0.07, green: 0.07, blue: 0.09)
+    private let tarjeta = Color(red: 0.13, green: 0.13, blue: 0.16)
+
+    private var destino: DestinoDirecto {
+        destinosDirecto.first { $0.nombre == m.destinoDirecto }
+            ?? destinosDirecto[0]
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    if let logo = cargarLogoViper() {
+                        Image(uiImage: logo).resizable().scaledToFit()
+                            .frame(height: 34)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("DIRECTO A REDES").font(.headline).negrita()
+                            .trackingViper(2).foregroundStyle(.white)
+                        Text("Tu programa, con logo y beat, en directo")
+                            .font(.caption).foregroundStyle(.gray)
+                    }
+                    Spacer()
+                    Button("Cerrar") { cerrar() }
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .background(Color.white.opacity(0.10))
+                        .foregroundStyle(.white).cornerRadius(11)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(destinosDirecto, id: \.nombre) { d in
+                            Button {
+                                m.destinoDirecto = d.nombre
+                                cargarDestino()
+                            } label: {
+                                Label(d.nombre, systemImage: d.icono)
+                                    .font(.headline).negrita()
+                                    .padding(.horizontal, 18)
+                                    .frame(minHeight: 54)
+                                    .background(m.destinoDirecto == d.nombre
+                                        ? doradoViper
+                                        : Color.white.opacity(0.08))
+                                    .foregroundStyle(
+                                        m.destinoDirecto == d.nombre
+                                        ? Color.black : Color.white)
+                                    .cornerRadius(14)
+                            }
+                        }
+                    }
+                }
+
+                Text(destino.nota)
+                    .font(.subheadline).foregroundStyle(.gray)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("URL DEL SERVIDOR").font(.caption).negrita()
+                        .trackingViper(1.5).foregroundStyle(doradoViper)
+                    TextField("rtmps://…", text: $servidor)
+                        .textFieldStyle(.plain)
+                        .font(.body).foregroundStyle(.white)
+                        .padding(14).background(tarjeta).cornerRadius(12)
+                        .autocorrectionDisabled(true)
+                    Text("CLAVE DE EMISIÓN").font(.caption).negrita()
+                        .trackingViper(1.5).foregroundStyle(doradoViper)
+                    SecureField("Pega tu clave", text: $clave)
+                        .textFieldStyle(.plain)
+                        .font(.body).foregroundStyle(.white)
+                        .padding(14).background(tarjeta).cornerRadius(12)
+                    Text("La clave se guarda solo en el llavero de este dispositivo. No la compartas: quien la tenga puede emitir en tu cuenta.")
+                        .font(.caption).foregroundStyle(.gray)
+                }
+
+                if let estado = m.estadoDirecto {
+                    Label(estado, systemImage: m.enDirecto
+                          ? "dot.radiowaves.left.and.right"
+                          : "info.circle.fill")
+                        .font(.subheadline).negrita()
+                        .foregroundStyle(m.enDirecto ? Color.red : .white)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(tarjeta).cornerRadius(12)
+                }
+                if let aviso {
+                    Text(aviso).font(.subheadline)
+                        .foregroundStyle(.orange)
+                }
+
+                if m.enDirecto {
+                    Button {
+                        m.pararDirecto()
+                    } label: {
+                        Label("Parar el directo", systemImage: "stop.fill")
+                            .font(.title3).negrita()
+                            .frame(maxWidth: .infinity, minHeight: 60)
+                            .background(Color.red).foregroundStyle(.white)
+                            .cornerRadius(16)
+                    }
+                } else {
+                    Button {
+                        empezar()
+                    } label: {
+                        Label("Empezar directo en \(destino.nombre)",
+                              systemImage: "antenna.radiowaves.left.and.right")
+                            .font(.title3).negrita()
+                            .frame(maxWidth: .infinity, minHeight: 60)
+                            .background(doradoViper)
+                            .foregroundStyle(.black).cornerRadius(16)
+                    }
+                }
+
+                Text("Consejo de cabina: para TikTok e Instagram usa formato 9:16; para Facebook y YouTube, 16:9. El sonido sale de la entrada del realizador (tu mesa por USB si está conectada).")
+                    .font(.caption).foregroundStyle(.gray)
+            }
+            .padding(20)
+        }
+        .background(fondo.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear { cargarDestino() }
+    }
+
+    private func cargarDestino() {
+        servidor = UserDefaults.standard.string(
+            forKey: "servidorDirecto-\(m.destinoDirecto)")
+            ?? destino.servidorPorDefecto
+        clave = LlavesDirecto.leer(servicio: m.destinoDirecto) ?? ""
+        aviso = nil
+    }
+
+    private func empezar() {
+        let url = servidor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = clave.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard url.hasPrefix("rtmp://") || url.hasPrefix("rtmps://") else {
+            aviso = "Falta la URL del servidor (empieza por rtmp:// o rtmps://)."
+            return
+        }
+        guard !k.isEmpty else {
+            aviso = "Falta la clave de emisión de \(destino.nombre)."
+            return
+        }
+        aviso = nil
+        UserDefaults.standard.set(url,
+            forKey: "servidorDirecto-\(m.destinoDirecto)")
+        LlavesDirecto.guardar(servicio: m.destinoDirecto, clave: k)
+        m.empezarDirecto(urlServidor: url, clave: k)
     }
 }
 
@@ -2861,10 +3174,18 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var ultimoEnvio = Date.distantPast
     private var codificando = false
     private var orientacionFisica: UIDeviceOrientation = .portrait
+    private let controlRemoto = ControlRemotoCamara()
     private var observadorOrientacion: NSObjectProtocol?
 
     func arrancar() {
         UIApplication.shared.isIdleTimerDisabled = true
+        // Ordenes del Apple Watch: llegan a este iPhone y se reenvian
+        // al realizador por el canal de control, sin tocar la pantalla.
+        controlRemoto.arrancar()
+        PuenteReloj.compartido.alRecibirOrden = { [weak self] orden in
+            self?.controlRemoto.enviar(orden)
+        }
+        PuenteReloj.compartido.activar()
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         if UIDevice.current.orientation.isValidInterfaceOrientation {
             orientacionFisica = UIDevice.current.orientation
@@ -2897,6 +3218,7 @@ final class CamaraModelo: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func parar() {
+        controlRemoto.parar()
         if let observadorOrientacion {
             NotificationCenter.default.removeObserver(observadorOrientacion)
         }
