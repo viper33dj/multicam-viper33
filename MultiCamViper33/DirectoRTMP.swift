@@ -1228,7 +1228,7 @@ final class EmisorRTMP {
     private func prepararCodificadorVideo() -> Bool {
         var sesion: VTCompressionSession?
         let estado = VTCompressionSessionCreate(
-            nil,
+            allocator: nil,
             width: Int32(ancho),
             height: Int32(alto),
             codecType: kCMVideoCodecType_H264,
@@ -1471,7 +1471,7 @@ final class EmisorRTMP {
     private func procesarAudio(_ sampleBuffer: CMSampleBuffer) {
         guard fase == .publicando, listoParaEnviar else { return }
         guard let descripcion = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let punteroASBD = CMFormatDescriptionGetStreamBasicDescription(descripcion)
+              let punteroASBD = CMAudioFormatDescriptionGetStreamBasicDescription(descripcion)
         else { return }
         let asbd = punteroASBD.pointee
         guard asbd.mFormatID == kAudioFormatLinearPCM,
@@ -1668,7 +1668,7 @@ final class EmisorRTMP {
             // consumido la entrada y dará el paquete en la próxima.
             return true
         }
-        var tamanoPaquete = bufferSalida.byteLength
+        var tamanoPaquete = Int(bufferSalida.byteLength)
         if let descripciones = bufferSalida.packetDescriptions {
             tamanoPaquete = min(tamanoPaquete, Int(descripciones.pointee.mDataByteSize))
         }
