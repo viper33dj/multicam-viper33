@@ -12,6 +12,7 @@ targets:
       # emparejado con el iPhone que lleve Viper33 Live.
       - target: Viper33Watch
         embed: true
+        platformFilter: iOS
     info:
       path: MultiCamViper33/Info.plist
       properties:
