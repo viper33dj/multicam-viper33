@@ -13,7 +13,7 @@ workflows:
       - name: Compilar sin firmar
         script: |
           xcodebuild -project MultiCamViper33.xcodeproj -scheme MultiCamViper33 \
-            -configuration Release -sdk iphoneos \
+            -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
       - name: Empaquetar IPA
         script: |
@@ -56,7 +56,7 @@ workflows:
       - name: Comprobar que iOS sigue compilando
         script: |
           xcodebuild -project MultiCamViper33.xcodeproj -scheme MultiCamViper33 \
-            -configuration Release -sdk iphoneos \
+            -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
       - name: Empaquetar app Mac
         script: |
@@ -83,7 +83,7 @@ workflows:
       - name: Compilar iOS sin firmar
         script: |
           xcodebuild -project MultiCamViper33.xcodeproj -scheme MultiCamViper33 \
-            -configuration Release -sdk iphoneos \
+            -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
       - name: Empaquetar IPA
         script: |
